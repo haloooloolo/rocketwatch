@@ -49,7 +49,6 @@ MAX_TIME_MS = 30_000
 MAX_LOG_BLOCK_RANGE = 100_000
 MAX_EVENT_BLOCK_RANGE = 1_000_000
 MAX_MULTICALL = 500
-MAX_DISCORD_MESSAGES = 25
 MAX_DISCORD_HISTORY = 100
 MAX_DISCORD_IMAGES = 4
 MAX_DISCORD_DOCUMENTS = 1
@@ -406,29 +405,22 @@ class ContractEventsInput(ContractInput):
     )
 
 
-class DiscordMessagesInput(BaseModel):
-    link: str = Field(description="Discord message link")
-    before: int = Field(
-        0,
-        ge=0,
-        le=MAX_DISCORD_MESSAGES,
-        description="Also return up to this many earlier messages in the channel",
-    )
-    after: int = Field(
-        0,
-        ge=0,
-        le=MAX_DISCORD_MESSAGES,
-        description="Also return up to this many later messages in the channel",
-    )
-
-
 class DiscordHistoryInput(BaseModel):
-    channel: str = Field(description="Channel or thread link, <#id> mention, or ID")
+    channel: str | None = Field(
+        None,
+        description="Channel or thread link, <#id> mention or ID; not needed "
+        "when around, before or after is a message link",
+    )
     limit: int = Field(25, ge=1, le=MAX_DISCORD_HISTORY)
+    around: str | None = Field(
+        None,
+        description="Message link or ISO time: the messages around it, the "
+        "linked message included. With limit 1, just that message",
+    )
     before: str | None = Field(
         None,
-        description="Only messages before this ISO time or message link; "
-        "the newest ones if neither this nor after is given",
+        description="Only messages before this ISO time or message link; the "
+        "newest ones if around, before and after are all left out",
     )
     after: str | None = Field(
         None, description="Only messages after this ISO time or message link"
@@ -594,7 +586,20 @@ def _discord_message(
     }
 
 
-def _history_bound(value: str | None) -> discord.abc.Snowflake | datetime | None:
+def _history_channel(args: DiscordHistoryInput) -> int:
+    if args.channel is not None:
+        ref = args.channel.strip()
+        match = CHANNEL_LINK.match(ref) or re.fullmatch(r"<#(\d+)>|(\d+)", ref)
+        if match is None:
+            raise ToolError("Expected a channel link, mention or ID")
+        return int(next(g for g in match.groups() if g))
+    for value in (args.around, args.before, args.after):
+        if value is not None and (match := MESSAGE_LINK.fullmatch(value.strip())):
+            return int(match[1])
+    raise ToolError("Name the channel, or give a message link")
+
+
+def _history_bound(value: str | None) -> discord.Object | datetime | None:
     if value is None:
         return None
     if match := MESSAGE_LINK.fullmatch(value.strip()):
@@ -806,24 +811,17 @@ class AskTools:
         if self.discord_client is not None:
             tools += [
                 AgentTool(
-                    "discord_messages",
-                    "Read a Discord message by its link, optionally with up to "
-                    f"{MAX_DISCORD_MESSAGES} messages before or after it in the same "
-                    "channel: text, embeds, polls, forwarded messages and "
-                    f"attachments, with up to {MAX_DISCORD_IMAGES} images and "
-                    f"{MAX_DISCORD_DOCUMENTS} PDF shown. Each message comes with its "
-                    "own link and the link of the message it replies to, so reply "
-                    "chains and links found in messages can be followed with further "
-                    "calls.",
-                    DiscordMessagesInput,
-                    self.discord_messages,
-                ),
-                AgentTool(
                     "discord_history",
-                    "Read a Discord channel or thread's messages, oldest first, in "
-                    "the same form as discord_messages: the newest ones, or those "
-                    "before or after a time or message. Page back by passing the "
-                    "first message's link as before.",
+                    "Read Discord messages, oldest first: a linked message and "
+                    "those around it, a channel or thread's newest messages, or "
+                    "those before or after a time or message. You get text, embeds, "
+                    "polls, forwarded messages and attachments, with up to "
+                    f"{MAX_DISCORD_IMAGES} images and {MAX_DISCORD_DOCUMENTS} PDF "
+                    "shown, a linked message's first. Each message comes with its "
+                    "own link and the link of the message it replies to, so reply "
+                    "chains and links found in messages can be followed with "
+                    "further calls. Page back by passing the first message's link "
+                    "as before.",
                     DiscordHistoryInput,
                     self.discord_history,
                 ),
@@ -981,46 +979,25 @@ class AskTools:
             raise ToolError("The bot can't open that channel")
         return channel
 
-    async def discord_messages(self, args: DiscordMessagesInput) -> ToolOutput:
-        if (match := MESSAGE_LINK.fullmatch(args.link.strip())) is None:
-            raise ToolError("Not a Discord message link")
-        channel_id, message_id = int(match[1]), int(match[2])
-        channel = await self._channel(channel_id)
-        try:
-            target = await channel.fetch_message(message_id)
-            earlier = (
-                [m async for m in channel.history(limit=args.before, before=target)]
-                if args.before
-                else []
-            )
-            later = (
-                [
-                    m
-                    async for m in channel.history(
-                        limit=args.after, after=target, oldest_first=True
-                    )
-                ]
-                if args.after
-                else []
-            )
-        except discord.Forbidden:
-            raise ToolError("The bot can't read that channel") from None
-        except discord.NotFound:
-            raise ToolError("No such message") from None
-        messages = [*reversed(earlier), target, *later]
-        # the linked message gets the first pick of images and PDFs
-        return await _read_messages(messages, {"linked": target.jump_url}, target)
-
     async def discord_history(self, args: DiscordHistoryInput) -> ToolOutput:
-        ref = args.channel.strip()
-        match = CHANNEL_LINK.match(ref) or re.fullmatch(r"<#(\d+)>|(\d+)", ref)
-        if match is None:
-            raise ToolError("Expected a channel link, mention or ID")
-        channel = await self._channel(int(next(g for g in match.groups() if g)))
-        before = _history_bound(args.before)
-        after = _history_bound(args.after)
+        if args.around is not None and (args.before or args.after):
+            raise ToolError("Use around on its own, or before and after")
+        channel = await self._channel(_history_channel(args))
+        around, before, after = (
+            _history_bound(v) for v in (args.around, args.before, args.after)
+        )
+        target: discord.Message | None = None
         try:
-            if after is not None:
+            if isinstance(around, discord.Object):
+                target = await channel.fetch_message(around.id)
+            if target is not None and args.limit == 1:
+                messages = [target]
+            elif around is not None:
+                history = channel.history(
+                    limit=args.limit, around=target or around, oldest_first=True
+                )
+                messages = [m async for m in history]
+            elif after is not None:
                 history = channel.history(
                     limit=args.limit, before=before, after=after, oldest_first=True
                 )
@@ -1030,8 +1007,11 @@ class AskTools:
                 messages = [m async for m in history][::-1]
         except discord.Forbidden:
             raise ToolError("The bot can't read that channel") from None
+        except discord.NotFound:
+            raise ToolError("No such message") from None
         name = getattr(channel, "name", None)
-        return await _read_messages(messages, {"channel": name})
+        # a linked message gets the first pick of images and PDFs
+        return await _read_messages(messages, {"channel": name}, target)
 
     async def discord_channels(self, _: NoInput) -> str:
         assert self.server is not None

@@ -28,7 +28,6 @@ from rocketwatch.plugins.ask.tools import (
     ContractInput,
     DefiLlamaInput,
     DiscordHistoryInput,
-    DiscordMessagesInput,
     EthRpcInput,
     FileInput,
     GithubSearchInput,
@@ -43,6 +42,7 @@ from rocketwatch.plugins.ask.tools import (
 from rocketwatch.plugins.signaling.signaling import Proposal, Signaling, Vote
 from rocketwatch.utils import agent, rocketpool, shared_w3
 from rocketwatch.utils.agent import ToolError
+from tests.lib.images import png
 
 NODE = "0x" + "11" * 20
 
@@ -630,126 +630,84 @@ def _discord_message(
     return message
 
 
-class TestDiscordMessages:
-    LINK = "https://discord.com/channels/1/2/20"
-
-    @pytest.fixture
-    def channel(self) -> MagicMock:
-        history = {
-            "before": [_discord_message(19, "second"), _discord_message(18, "first")],
-            "after": [_discord_message(21, "reply", reply_to=20)],
-        }
-
-        def read(limit: int, **kwargs: Any) -> Any:
-            async def gen() -> Any:
-                for m in history["before" if "before" in kwargs else "after"][:limit]:
-                    yield m
-
-            return gen()
-
-        channel = MagicMock(spec=discord.TextChannel)
-        channel.fetch_message = AsyncMock(return_value=_discord_message(20, "linked"))
-        channel.history = MagicMock(side_effect=read)
-        return channel
-
-    @pytest.fixture
-    def tools(self, channel: MagicMock) -> AskTools:
-        client = MagicMock()
-        client.get_channel = MagicMock(return_value=channel)
-        return AskTools(MagicMock(), discord_client=client)
-
-    @pytest.mark.parametrize(
-        ("kwargs", "offered"),
-        [
-            ({}, set()),
-            ({"server": MagicMock()}, set()),
-            ({"discord_client": MagicMock()}, {"discord_messages", "discord_history"}),
-            (
-                {"discord_client": MagicMock(), "server": MagicMock()},
-                {"discord_messages", "discord_history", "discord_channels"},
-            ),
-        ],
-    )
-    def test_offered_with_a_client(
-        self, kwargs: dict[str, Any], offered: set[str]
-    ) -> None:
-        names = {t.name for t in AskTools(MagicMock(), **kwargs).definitions()}
-        assert {n for n in names if n.startswith("discord_")} == offered
-
-    async def test_message_with_context_in_order(self, tools: AskTools) -> None:
-        result = json.loads(
-            (
-                await tools.discord_messages(
-                    DiscordMessagesInput(link=self.LINK, before=2, after=1)
-                )
-            ).text
-        )
-        assert result["linked"] == self.LINK
-        assert [m["text"] for m in result["messages"]] == [
-            "first",
-            "second",
-            "linked",
-            "reply",
-        ]
-        # replies point back, so the model can follow a chain
-        assert result["messages"][3]["reply_to"] == self.LINK
-
-    async def test_just_the_message(self, tools: AskTools, channel: MagicMock) -> None:
-        result = json.loads(
-            (await tools.discord_messages(DiscordMessagesInput(link=self.LINK))).text
-        )
-        assert [m["text"] for m in result["messages"]] == ["linked"]
-        channel.history.assert_not_called()
-
-    async def test_unreadable_channel(
-        self, tools: AskTools, channel: MagicMock
-    ) -> None:
-        channel.fetch_message.side_effect = discord.Forbidden(
-            MagicMock(status=403), "no access"
-        )
-        with pytest.raises(ToolError, match="can't read"):
-            await tools.discord_messages(DiscordMessagesInput(link=self.LINK))
-
-    async def test_channel_the_asker_cant_read(
-        self, tools: AskTools, channel: MagicMock
-    ) -> None:
-        channel.permissions_for.return_value = discord.Permissions.none()
-        result = json.loads(
-            (await tools.discord_messages(DiscordMessagesInput(link=self.LINK))).text
-        )
-        assert [m["text"] for m in result["messages"]] == ["linked"]
-
-    async def test_dms_stay_closed(self, tools: AskTools) -> None:
-        dm = MagicMock(spec=discord.DMChannel)
-        assert tools.discord_client is not None
-        tools.discord_client.get_channel = MagicMock(return_value=dm)
-        with pytest.raises(ToolError, match="can't open"):
-            await tools.discord_messages(DiscordMessagesInput(link=self.LINK))
-        dm.fetch_message.assert_not_called()
-
-    async def test_not_a_link(self, tools: AskTools) -> None:
-        with pytest.raises(ToolError, match="Not a Discord message link"):
-            await tools.discord_messages(
-                DiscordMessagesInput(link="https://example.com/channels/1/2/3")
-            )
+def _image_attachment(shade: int) -> MagicMock:
+    att = MagicMock(spec=discord.Attachment)
+    att.filename = f"shot{shade}.png"
+    att.content_type = "image/png"
+    att.size = 100
+    att.description = None
+    att.url = f"https://cdn.discordapp.com/attachments/1/2/shot{shade}.png"
+    att.proxy_url = att.url
+    att.is_spoiler = MagicMock(return_value=False)
+    att.read = AsyncMock(return_value=png(shade))
+    return att
 
 
 class TestDiscordHistory:
-    @pytest.fixture
-    def channel(self) -> MagicMock:
-        # newest first, as Discord returns them unless asked for oldest first
-        stored = [_discord_message(i, f"m{i}") for i in (13, 12, 11, 10)]
+    @staticmethod
+    def link(message_id: int) -> str:
+        return f"https://discord.com/channels/1/2/{message_id}"
 
-        def history(limit: int, oldest_first: bool = False, **_: Any) -> Any:
+    @pytest.fixture
+    def stored(self) -> list[MagicMock]:
+        return [
+            _discord_message(10, "m10"),
+            _discord_message(11, "m11"),
+            _discord_message(12, "m12", reply_to=11),
+            _discord_message(13, "m13"),
+        ]
+
+    @pytest.fixture
+    def channel(self, stored: list[MagicMock]) -> MagicMock:
+        """A channel that pages like Discord: newest first unless asked for
+        oldest first, and around splits the limit evenly."""
+
+        def position(bound: Any) -> Any:
+            if isinstance(bound, datetime):
+                return lambda m: m.created_at, bound
+            return lambda m: m.id, bound.id
+
+        def history(
+            limit: int,
+            before: Any = None,
+            after: Any = None,
+            around: Any = None,
+            oldest_first: bool = False,
+        ) -> Any:
+            found = list(stored)
+            if before is not None:
+                key, at = position(before)
+                found = [m for m in found if key(m) < at]
+            if after is not None:
+                key, at = position(after)
+                found = [m for m in found if key(m) > at]
+            if around is not None:
+                key, at = position(around)
+                middle = next(i for i, m in enumerate(found) if key(m) >= at)
+                start = max(0, middle - limit // 2)
+                found = found[start : start + limit]
+            elif after is not None:
+                found = found[:limit]
+            else:
+                found = found[-limit:]
+            ordered = found if oldest_first else found[::-1]
+
             async def gen() -> Any:
-                for m in (stored[::-1] if oldest_first else stored)[:limit]:
+                for m in ordered:
                     yield m
 
             return gen()
+
+        async def fetch(message_id: int) -> MagicMock:
+            for m in stored:
+                if m.id == message_id:
+                    return m
+            raise discord.NotFound(MagicMock(status=404), "gone")
 
         channel = MagicMock(spec=discord.TextChannel)
         channel.name = "general"
         channel.history = MagicMock(side_effect=history)
+        channel.fetch_message = AsyncMock(side_effect=fetch)
         return channel
 
     @pytest.fixture
@@ -762,40 +720,83 @@ class TestDiscordHistory:
     def tools(self, client: MagicMock) -> AskTools:
         return AskTools(MagicMock(), discord_client=client)
 
-    async def test_newest_messages_read_in_order(
-        self, tools: AskTools, channel: MagicMock
+    async def _texts(self, tools: AskTools, **args: Any) -> list[str]:
+        output = await tools.discord_history(DiscordHistoryInput(**args))
+        return [m["text"] for m in json.loads(output.text)["messages"]]
+
+    @pytest.mark.parametrize(
+        ("kwargs", "offered"),
+        [
+            ({}, set()),
+            ({"server": MagicMock()}, set()),
+            ({"discord_client": MagicMock()}, {"discord_history"}),
+            (
+                {"discord_client": MagicMock(), "server": MagicMock()},
+                {"discord_history", "discord_channels"},
+            ),
+        ],
+    )
+    def test_offered_with_a_client(
+        self, kwargs: dict[str, Any], offered: set[str]
     ) -> None:
+        names = {t.name for t in AskTools(MagicMock(), **kwargs).definitions()}
+        assert {n for n in names if n.startswith("discord_")} == offered
+
+    async def test_newest_messages_in_order(self, tools: AskTools) -> None:
         output = await tools.discord_history(DiscordHistoryInput(channel="2", limit=2))
 
         result = json.loads(output.text)
         assert result["channel"] == "general"
         assert [m["text"] for m in result["messages"]] == ["m12", "m13"]
-        assert channel.history.call_args.kwargs["before"] is None
+        # replies point back, so the model can follow a chain
+        assert result["messages"][0]["reply_to"] == self.link(11)
 
-    async def test_messages_after_a_time(
-        self, tools: AskTools, channel: MagicMock
-    ) -> None:
-        output = await tools.discord_history(
-            DiscordHistoryInput(channel="2", limit=2, after="2026-10-24T21:00:00")
+    async def test_messages_after_a_time(self, tools: AskTools) -> None:
+        texts = await self._texts(
+            tools, channel="2", limit=2, after="2026-10-24T21:10:30"
         )
-
-        assert [m["text"] for m in json.loads(output.text)["messages"]] == [
-            "m10",
-            "m11",
-        ]
-        kwargs = channel.history.call_args.kwargs
-        assert kwargs["after"] == datetime(2026, 10, 24, 21, tzinfo=UTC)
-        assert kwargs["oldest_first"]
+        assert texts == ["m11", "m12"]
 
     async def test_pages_back_from_a_message(
+        self, tools: AskTools, client: MagicMock
+    ) -> None:
+        assert await self._texts(tools, before=self.link(12)) == ["m10", "m11"]
+        client.get_channel.assert_called_once_with(2)
+
+    async def test_linked_message_with_context(self, tools: AskTools) -> None:
+        texts = await self._texts(tools, around=self.link(12), limit=3)
+        assert texts == ["m11", "m12", "m13"]
+
+    async def test_just_the_linked_message(
         self, tools: AskTools, channel: MagicMock
     ) -> None:
-        await tools.discord_history(
-            DiscordHistoryInput(
-                channel="2", before="https://discord.com/channels/1/2/10"
-            )
+        assert await self._texts(tools, around=self.link(12), limit=1) == ["m12"]
+        channel.history.assert_not_called()
+
+    async def test_linked_message_gets_the_first_images(
+        self, tools: AskTools, stored: list[MagicMock]
+    ) -> None:
+        for m in stored:
+            m.attachments = [_image_attachment(m.id) for _ in range(4)]
+
+        output = await tools.discord_history(
+            DiscordHistoryInput(around=self.link(12), limit=3)
         )
-        assert channel.history.call_args.kwargs["before"].id == 10
+
+        assert {image.data for image in output.images} == {png(12)}
+
+    async def test_channel_the_asker_cant_read(
+        self, tools: AskTools, channel: MagicMock
+    ) -> None:
+        channel.permissions_for.return_value = discord.Permissions.none()
+        assert await self._texts(tools, around=self.link(12), limit=1) == ["m12"]
+
+    async def test_dms_stay_closed(self, tools: AskTools, client: MagicMock) -> None:
+        dm = MagicMock(spec=discord.DMChannel)
+        client.get_channel = MagicMock(return_value=dm)
+        with pytest.raises(ToolError, match="can't open"):
+            await tools.discord_history(DiscordHistoryInput(around=self.link(12)))
+        dm.fetch_message.assert_not_called()
 
     @pytest.mark.parametrize(
         "ref",
@@ -812,9 +813,20 @@ class TestDiscordHistory:
         await tools.discord_history(DiscordHistoryInput(channel=ref))
         client.get_channel.assert_called_once_with(2)
 
-    async def test_not_a_channel(self, tools: AskTools) -> None:
-        with pytest.raises(ToolError, match="channel link, mention or ID"):
-            await tools.discord_history(DiscordHistoryInput(channel="general"))
+    @pytest.mark.parametrize(
+        ("args", "error"),
+        [
+            ({"channel": "general"}, "channel link, mention or ID"),
+            ({"before": "2026-10-24T21:00:00"}, "Name the channel"),
+            ({"around": "https://discord.com/channels/1/2/12", "after": "x"}, "around"),
+            ({"around": "https://discord.com/channels/1/2/99"}, "No such message"),
+        ],
+    )
+    async def test_bad_requests(
+        self, tools: AskTools, args: dict[str, Any], error: str
+    ) -> None:
+        with pytest.raises(ToolError, match=error):
+            await tools.discord_history(DiscordHistoryInput(**args))
 
     async def test_channel_the_bot_cant_read(
         self, tools: AskTools, channel: MagicMock
