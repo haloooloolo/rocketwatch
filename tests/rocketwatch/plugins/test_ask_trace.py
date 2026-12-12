@@ -78,3 +78,12 @@ async def test_others_see_only_the_tool_names_of_owner_runs(
     assert "scam_reports" not in await traces.note(5, SENT, 7)
     assert "- mongo_find" in await traces.note(5, SENT, 7)
     assert "scam_reports" in await traces.note(5, SENT, OWNER_ID)
+
+
+async def test_answer_that_asked_back_knows_its_asker(traces: AnswerTraces) -> None:
+    await traces.save(1, 5, [], asks_back=True)
+    await traces.save(2, 5, [])
+
+    assert await traces.asker_if_asked_back(1) == 5
+    assert await traces.asker_if_asked_back(2) is None
+    assert await traces.asker_if_asked_back(3) is None

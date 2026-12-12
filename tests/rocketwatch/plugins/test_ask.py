@@ -1,4 +1,5 @@
 import asyncio
+import re
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -14,6 +15,7 @@ from rocketwatch.plugins.ask.ask import (
     MAX_MESSAGE_TEXT,
     Answer,
     Ask,
+    ChoiceButton,
     ConfirmView,
     ImagesBlock,
     TextBlock,
@@ -463,6 +465,35 @@ class TestRenderAnswer:
         ]
         assert button["custom_id"] == f"button:delete:{ASKER_ID}"
 
+    def test_choices_are_buttons_for_the_asker(self) -> None:
+        choices = ["Megapools", "Minipools", " ", "Megapools", "x" * 100]
+        view, _ = render_answer(
+            _answer(asks_back=True, choices=choices),
+            {},
+            footer_text="1 tool calls",
+            asker_id=ASKER_ID,
+        )
+
+        buttons = [
+            c
+            for c in _components(view)
+            if c["type"] == discord.ComponentType.button.value and "label" in c
+        ]
+        assert [b["label"] for b in buttons] == ["Megapools", "Minipools", "x" * 80]
+        assert [b["custom_id"] for b in buttons] == [
+            f"ask:choice:{ASKER_ID}:{i}" for i in range(3)
+        ]
+
+    def test_at_most_five_choices(self) -> None:
+        view, _ = render_answer(
+            _answer(choices=[f"option {i}" for i in range(8)]),
+            {},
+            footer_text="1 tool calls",
+            asker_id=ASKER_ID,
+        )
+        labels = [c.get("label") for c in _components(view) if c.get("label")]
+        assert len(labels) == ask_module.MAX_CHOICES
+
     def test_gallery_and_downloads(self) -> None:
         files = {"a.png": PNG, "b.png": PNG, "nodes.csv": b"x"}
         view, attached = render_answer(
@@ -663,6 +694,49 @@ class TestOnMessage:
         [saved] = [c.args[0] for c in cog.traces.collection.insert_one.call_args_list]
         assert saved["_id"] == message.reply.return_value.id
         assert saved["calls"][0]["tool"] == "mongo_find"
+
+    async def test_records_a_question_back(
+        self, cog: Ask, run_agent: AsyncMock
+    ) -> None:
+        run_agent.side_effect = None
+        run_agent.return_value = AgentResult(
+            _answer(TextBlock(text="Which pools?"), asks_back=True), Usage()
+        )
+
+        await cog.on_message(_message(f"<@{BOT_ID}> list pools"))
+
+        [saved] = [c.args[0] for c in cog.traces.collection.insert_one.call_args_list]
+        assert saved["asks_back"] is True
+
+    @pytest.fixture
+    def asked_owner_back(self, cog: Ask) -> None:
+        async def find_one(query: dict[str, Any], *_: Any) -> dict[str, Any] | None:
+            return {"asker": OWNER_ID} if query.get("asks_back") else None
+
+        cog.traces.collection.find_one = AsyncMock(side_effect=find_one)
+
+    @pytest.mark.usefixtures("asked_owner_back")
+    async def test_reply_to_a_question_back_answers_right_away(
+        self, cog: Ask, run_agent: AsyncMock
+    ) -> None:
+        message = _reply_to(_answer_message(50, "Which pools?"), "megapools")
+
+        await cog.on_message(message)
+
+        run_agent.assert_awaited_once()
+        assert "Do you want me to respond?" not in message.reply.call_args.args
+
+    @pytest.mark.usefixtures("asked_owner_back")
+    async def test_others_replying_to_a_question_back_are_asked_first(
+        self, cog: Ask, run_agent: AsyncMock
+    ) -> None:
+        message = _reply_to(_answer_message(50, "Which pools?"), "megapools")
+        message.author.id = STRANGER_ID
+
+        await cog.on_message(message)
+
+        run_agent.assert_not_awaited()
+        assert message.reply.call_args.args == ("Do you want me to respond?",)
 
     async def test_failing_to_record_doesnt_fail_the_answer(
         self, cog: Ask, run_agent: AsyncMock
@@ -932,6 +1006,135 @@ class TestOnMessage:
         assert message.reply.call_args.kwargs["embed"].title == "Couldn't answer that"
 
 
+class TestChoices:
+    @pytest.fixture
+    def run_agent(self, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+        run_agent = AsyncMock(return_value=AgentResult(_answer(), Usage()))
+        monkeypatch.setattr(ask_module, "run_agent", run_agent)
+        return run_agent
+
+    @pytest.fixture
+    def answer(self) -> MagicMock:
+        """An answer that asked back, with its buttons as Discord returns them."""
+        question = _message(f"<@{BOT_ID}> list pools", message_id=10)
+        answer = _answer_message(11, parent=question)
+        view, _ = render_answer(
+            _answer(TextBlock(text="Which pools?"), choices=["Megapools", "Minipools"]),
+            {},
+            footer_text="0 tool calls · 2k tokens · <$0.01",
+            asker_id=OWNER_ID,
+        )
+        answer.components = [
+            discord.components._component_factory(c) for c in view.to_components()
+        ]
+
+        async def reply(content: str, **_: Any) -> MagicMock:
+            return _message(
+                content,
+                message_id=12,
+                author_id=BOT_ID,
+                parent=answer,
+                mentions=[_user(OWNER_ID, "owner")],
+            )
+
+        answer.reply = AsyncMock(side_effect=reply)
+        return answer
+
+    @staticmethod
+    def _click(cog: Ask, answer: MagicMock, user_id: int) -> MagicMock:
+        interaction = _interaction(user_id)
+        interaction.user.mention = f"<@{user_id}>"
+        interaction.user.display_name = "owner"
+        interaction.message = answer
+        interaction.client.get_cog = MagicMock(return_value=cog)
+        interaction.response.edit_message = AsyncMock()
+        return interaction
+
+    async def test_click_is_answered_as_the_askers_reply(
+        self, cog: Ask, run_agent: AsyncMock, answer: MagicMock
+    ) -> None:
+        interaction = self._click(cog, answer, OWNER_ID)
+
+        await ChoiceButton(OWNER_ID, 0, "Megapools").callback(interaction)
+
+        assert answer.reply.call_args.args == (f"<@{OWNER_ID}> chose: Megapools",)
+        assert answer.reply.call_args.kwargs["allowed_mentions"].users is False
+        turns = run_agent.call_args.args[2]
+        assert turns[-1].text.endswith(
+            "[owner picked one of the answers you offered]\nMegapools"
+        )
+        assert any(t.role == "assistant" and "Which pools?" in t.text for t in turns)
+        [saved] = [c.args[0] for c in cog.traces.collection.insert_one.call_args_list]
+        assert saved["asker"] == OWNER_ID
+
+    async def test_choices_close_once_one_is_clicked(
+        self, cog: Ask, run_agent: AsyncMock, answer: MagicMock
+    ) -> None:
+        interaction = self._click(cog, answer, OWNER_ID)
+
+        await ChoiceButton(OWNER_ID, 0, "Megapools").callback(interaction)
+
+        view = interaction.response.edit_message.call_args.kwargs["view"]
+        buttons = {
+            b.custom_id: b.disabled
+            for b in view.walk_children()
+            if isinstance(b, ui.Button)
+        }
+        assert buttons == {
+            f"ask:choice:{OWNER_ID}:0": True,
+            f"ask:choice:{OWNER_ID}:1": True,
+            f"button:delete:{OWNER_ID}": False,
+        }
+
+    async def test_only_the_asker_can_click(
+        self, cog: Ask, run_agent: AsyncMock, answer: MagicMock
+    ) -> None:
+        interaction = self._click(cog, answer, STRANGER_ID)
+
+        await ChoiceButton(OWNER_ID, 0, "Megapools").callback(interaction)
+
+        interaction.response.send_message.assert_awaited_once()
+        answer.reply.assert_not_awaited()
+        run_agent.assert_not_awaited()
+
+    async def test_busy_asker_waits(
+        self, cog: Ask, run_agent: AsyncMock, answer: MagicMock
+    ) -> None:
+        cog.running.add(OWNER_ID)
+        interaction = self._click(cog, answer, OWNER_ID)
+
+        await ChoiceButton(OWNER_ID, 0, "Megapools").callback(interaction)
+
+        interaction.response.send_message.assert_awaited_once()
+        interaction.response.edit_message.assert_not_awaited()
+        run_agent.assert_not_awaited()
+
+    async def test_button_works_after_a_restart(self) -> None:
+        match = re.fullmatch(
+            ChoiceButton.__discord_ui_compiled_template__, "ask:choice:7:1"
+        )
+        assert match is not None
+
+        button = await ChoiceButton.from_custom_id(
+            MagicMock(), ui.Button(label="Minipools"), match
+        )
+
+        assert (button.asker_id, button.label) == (7, "Minipools")
+
+    async def test_earlier_click_reads_as_the_askers_reply(
+        self, cog: Ask, answer: MagicMock
+    ) -> None:
+        choice = await answer.reply(f"<@{OWNER_ID}> chose: Megapools")
+        later = _answer_message(13, "There are 300 megapools.", parent=choice)
+        follow_up = _reply_to(later, f"<@{BOT_ID}> and minipools?")
+
+        turns = await _turns(cog, follow_up)
+
+        [picked] = [t for t in turns if "picked one of the answers" in t.text]
+        assert picked.role == "user"
+        assert picked.text.endswith("Megapools")
+
+
 class TestQuestionLimit:
     async def test_comes_from_the_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(cfg._instance.ask, "question_limit_cents", 40)
@@ -989,6 +1192,7 @@ class TestSetup:
         bot.add_cog = AsyncMock()
         await setup(bot)
         bot.add_cog.assert_awaited_once()
+        bot.add_dynamic_items.assert_called_once_with(ChoiceButton)
 
     @pytest.mark.parametrize(
         "llm",

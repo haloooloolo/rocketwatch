@@ -23,12 +23,20 @@ class AnswerTraces:
     def __init__(self, collection: AsyncCollection[dict[str, Any]]) -> None:
         self.collection = collection
 
-    async def save(self, answer_id: int, asker: int, calls: Sequence[ToolCall]) -> None:
+    async def save(
+        self,
+        answer_id: int,
+        asker: int,
+        calls: Sequence[ToolCall],
+        *,
+        asks_back: bool = False,
+    ) -> None:
         direct = [c for c in calls if not c.from_code]
         await self.collection.insert_one(
             {
                 "_id": answer_id,
                 "asker": asker,
+                "asks_back": asks_back,
                 "calls": [
                     {
                         "tool": c.name,
@@ -44,6 +52,13 @@ class AnswerTraces:
                 "script_calls": Counter(c.name for c in calls if c.from_code),
             }
         )
+
+    async def asker_if_asked_back(self, answer_id: int) -> int | None:
+        """Who asked, if the answer ends with a question back to them."""
+        doc = await self.collection.find_one(
+            {"_id": answer_id, "asks_back": True}, {"asker": 1}
+        )
+        return None if doc is None else doc["asker"]
 
     async def note(self, answer_id: int, sent: datetime, reader: int) -> str:
         """What reader's follow-up is told about an earlier answer."""
