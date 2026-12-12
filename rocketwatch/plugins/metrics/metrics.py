@@ -85,8 +85,8 @@ class Metrics(commands.Cog):
                 )
             ).to_list(length=5)
             desc += "Command Usage:\n"
-            for command in most_used_commands:
-                desc += f" - {command['_id']}: {command['count']}\n"
+            for usage in most_used_commands:
+                desc += f" - {usage['_id']}: {usage['count']}\n"
 
             top_users = await (
                 await self.collection.aggregate(
