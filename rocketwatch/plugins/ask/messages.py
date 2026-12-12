@@ -1,3 +1,4 @@
+import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -7,7 +8,7 @@ import aiohttp
 import discord
 from discord import Message, MessageSnapshot
 
-from rocketwatch.utils.llm import DocumentInput, ImageInput
+from rocketwatch.utils.llm import DocumentInput, ImageInput, prepare_image
 
 # the usage line under every answer: it marks a message as one, and is kept out
 # of the history so the model doesn't imitate it
@@ -15,9 +16,13 @@ USAGE_LINE = re.compile(r"^-# \d+ tool calls? · .*$\n?", re.M)
 MESSAGE_LINK = re.compile(
     r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/(?:@me|\d+)/(\d+)/(\d+)"
 )
+CHANNEL_LINK = re.compile(
+    r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/(?:@me|\d+)/(\d+)"
+)
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 TEXT_TYPES = ("text/", "application/json")
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
+# larger than the API takes, since images are shrunk to fit
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_TEXT_BYTES = 100_000
 MAX_DOCUMENT_BYTES = 5 * 1024 * 1024
 IMAGE_TIMEOUT = aiohttp.ClientTimeout(total=10)
@@ -38,31 +43,18 @@ class MessageContent:
     documents: list[DocumentInput] = field(default_factory=list)
 
 
-async def readable_channel(
-    client: discord.Client, reader: discord.abc.User, channel_id: int
+async def open_channel(
+    client: discord.Client, channel_id: int
 ) -> discord.abc.Messageable | None:
-    """The channel, if reader can read its history; None otherwise, or if the
-    bot can't open it either."""
+    """A server channel or thread the bot can open. None otherwise, and for DMs,
+    which belong to whoever the bot talked to there."""
     try:
         channel = client.get_channel(channel_id) or await client.fetch_channel(
             channel_id
         )
     except discord.HTTPException:
         return None
-    if isinstance(channel, discord.DMChannel):
-        recipient = channel.recipient
-        return channel if recipient is not None and recipient.id == reader.id else None
     if not isinstance(channel, discord.abc.GuildChannel | discord.Thread):
-        return None
-    guild = channel.guild
-    member = guild.get_member(reader.id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(reader.id)
-        except discord.HTTPException:
-            return None
-    perms = channel.permissions_for(member)
-    if not (perms.view_channel and perms.read_message_history):
         return None
     return channel if isinstance(channel, discord.abc.Messageable) else None
 
@@ -85,15 +77,20 @@ def is_text(att: discord.Attachment) -> bool:
     return _content_type(att).startswith(TEXT_TYPES) and att.size <= MAX_TEXT_BYTES
 
 
-def take_image(
+async def _image(data: bytes) -> ImageInput | None:
+    return await asyncio.to_thread(prepare_image, data)
+
+
+async def take_image(
     att: discord.Attachment, data: bytes, budget: MediaBudget
 ) -> ImageInput | None:
     """An attachment's data as an image for the model, while the budget lasts."""
     kind = _content_type(att)
     if kind not in IMAGE_TYPES or len(data) > MAX_IMAGE_BYTES or budget.images < 1:
         return None
-    budget.images -= 1
-    return ImageInput(data, kind)
+    if (image := await _image(data)) is not None:
+        budget.images -= 1
+    return image
 
 
 def _size(n: int) -> str:
@@ -165,8 +162,12 @@ async def _read_attachment(
     name = att.filename + (" (spoiler)" if att.is_spoiler() else "")
     alt = f": {att.description}" if att.description else ""
     if kind in IMAGE_TYPES:
-        if budget.images > 0 and att.size <= MAX_IMAGE_BYTES:
-            out.images.append(ImageInput(await att.read(), kind))
+        if (
+            budget.images > 0
+            and att.size <= MAX_IMAGE_BYTES
+            and (image := await _image(await att.read())) is not None
+        ):
+            out.images.append(image)
             budget.images -= 1
             return f"[Image {name}{alt}]"
         return f"[Image {name}{alt}, not shown]"
@@ -197,7 +198,7 @@ async def _download_image(url: str) -> ImageInput | None:
             data = await resp.content.read(MAX_IMAGE_BYTES + 1)
     except (aiohttp.ClientError, TimeoutError):
         return None
-    return ImageInput(data, kind) if len(data) <= MAX_IMAGE_BYTES else None
+    return await _image(data) if len(data) <= MAX_IMAGE_BYTES else None
 
 
 async def read_message(

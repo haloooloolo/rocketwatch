@@ -1,6 +1,5 @@
 import builtins
 import logging
-import re
 from datetime import UTC, datetime
 from operator import itemgetter
 from typing import Any
@@ -17,6 +16,7 @@ from rocketwatch.bot import RocketWatch
 from rocketwatch.utils.config import cfg
 from rocketwatch.utils.embeds import Embed
 from rocketwatch.utils.file import TextFile
+from rocketwatch.utils.views import DeletableView
 
 log = logging.getLogger("rocketwatch.support_utils")
 
@@ -58,43 +58,6 @@ class AdminView(ui.View):
                 template["title"], template["description"], self.db, self.template_name
             )
         )
-
-
-class DeleteMessageButton(
-    ui.DynamicItem[ui.Button[Any]],
-    template=r"button:delete:(?P<id>\d+)",
-):
-    def __init__(self, user_id: int) -> None:
-        super().__init__(
-            ui.Button(
-                emoji="<:delete:1364953621191721002>",
-                style=ButtonStyle.gray,
-                custom_id=f"button:delete:{user_id}",
-            )
-        )
-        self.user_id = user_id
-
-    @classmethod
-    async def from_custom_id(
-        cls,
-        interaction: Interaction[Any],
-        item: ui.Item[Any],
-        match: re.Match[str],
-    ) -> "DeleteMessageButton":
-        return cls(int(match["id"]))
-
-    async def callback(self, interaction: Interaction[Any]) -> None:
-        if (interaction.user.id == self.user_id) and interaction.message:
-            await interaction.message.delete()
-            log.warning(
-                f"Message deleted by {interaction.user} in {interaction.channel}"
-            )
-
-
-class DeletableView(ui.View):
-    def __init__(self, user: User | Member) -> None:
-        super().__init__(timeout=None)
-        self.add_item(DeleteMessageButton(user.id))
 
 
 class AdminModal(ui.Modal, title="Change Template Message"):
@@ -443,6 +406,5 @@ class SupportUtils(GroupCog, name="support"):
 
 
 async def setup(self: RocketWatch) -> None:
-    self.add_dynamic_items(DeleteMessageButton)
     await self.add_cog(SupportUtils(self))
     await self.add_cog(SupportGlobal(self))

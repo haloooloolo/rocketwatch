@@ -320,6 +320,46 @@ def _tool_result(
     }
 
 
+def _unreadable_media(err: Exception) -> list[str]:
+    """Where in the request the images or PDFs the API couldn't process are,
+    as paths like messages.8.content.0.content.1."""
+    body = getattr(err, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    if not isinstance(details, dict):
+        return []
+    if details.get("error_code") != "media_processing_failed":
+        return []
+    return [p for p in details.get("paths") or [] if isinstance(p, str)]
+
+
+def _drop_media(messages: list[BetaMessageParam], paths: list[str]) -> bool:
+    """Replaces the media blocks at paths with a note saying so. False if none
+    of the paths led to one."""
+    dropped = False
+    for path in paths:
+        keys = path.split(".")
+        if keys[0] != "messages" or len(keys) < 3:
+            continue
+        node: Any = messages
+        try:
+            for key in keys[1:-1]:
+                node = node[int(key)] if key.isdigit() else node[key]
+            index = int(keys[-1])
+            block = node[index]
+        except (LookupError, TypeError, ValueError):
+            continue
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind in ("image", "document"):
+            what = "Image" if kind == "image" else "PDF"
+            node[index] = {
+                "type": "text",
+                "text": f"[{what} left out, the API couldn't process it]",
+            }
+            dropped = True
+    return dropped
+
+
 def _output_result(
     block: BetaToolUseBlock, output: str | ToolOutput, from_code: bool
 ) -> BetaToolResultBlockParam:
@@ -413,7 +453,7 @@ async def run_agent[T: BaseModel](
     container_files, as (name, content), are placed in the sandbox's $INPUT_DIR.
     Files that scripts save to $OUTPUT_DIR come back in the result's files.
     """
-    from anthropic import omit, transform_schema
+    from anthropic import BadRequestError, omit, transform_schema
 
     tools_by_name = {tool.name: tool for tool in tools}
     tool_params: list[BetaToolUnionParam] = [
@@ -469,25 +509,34 @@ async def run_agent[T: BaseModel](
             ):
                 last["content"].append({"type": "text", "text": OUT_OF_TOOLS})
                 told = True
-            response = await provider.client.beta.messages.create(
-                model=provider.model,
-                max_tokens=max_tokens,
-                betas=["server-side-fallback-2026-07-01", FILES_BETA],
-                fallbacks="default",
-                cache_control={"type": "ephemeral"},
-                system=[
-                    {
-                        "type": "text",
-                        "text": system,
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ],
-                messages=messages,
-                tools=tool_params,
-                tool_choice=answer_now if forced else omit,
-                output_config=output_config,
-                container=container or omit,
-            )
+            while True:
+                try:
+                    response = await provider.client.beta.messages.create(
+                        model=provider.model,
+                        max_tokens=max_tokens,
+                        betas=["server-side-fallback-2026-07-01", FILES_BETA],
+                        fallbacks="default",
+                        cache_control={"type": "ephemeral"},
+                        system=[
+                            {
+                                "type": "text",
+                                "text": system,
+                                "cache_control": {"type": "ephemeral"},
+                            }
+                        ],
+                        messages=messages,
+                        tools=tool_params,
+                        tool_choice=answer_now if forced else omit,
+                        output_config=output_config,
+                        container=container or omit,
+                    )
+                    break
+                except BadRequestError as err:
+                    # one unreadable image shouldn't sink the whole answer
+                    paths = _unreadable_media(err)
+                    if not _drop_media(messages, paths):
+                        raise
+                    log.warning("Dropped unreadable media at %s", ", ".join(paths))
             log.info(
                 "Agent step %d: stop=%s in=%d cached=%d out=%d",
                 request,

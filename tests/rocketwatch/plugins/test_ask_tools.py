@@ -27,6 +27,7 @@ from rocketwatch.plugins.ask.tools import (
     ContractEventsInput,
     ContractInput,
     DefiLlamaInput,
+    DiscordHistoryInput,
     DiscordMessagesInput,
     EthRpcInput,
     FileInput,
@@ -655,16 +656,25 @@ class TestDiscordMessages:
     def tools(self, channel: MagicMock) -> AskTools:
         client = MagicMock()
         client.get_channel = MagicMock(return_value=channel)
-        return AskTools(MagicMock(), discord_client=client, reader=MagicMock(id=7))
+        return AskTools(MagicMock(), discord_client=client)
 
     @pytest.mark.parametrize(
-        "kwargs",
-        [{}, {"discord_client": MagicMock()}, {"reader": MagicMock(id=7)}],
+        ("kwargs", "offered"),
+        [
+            ({}, set()),
+            ({"server": MagicMock()}, set()),
+            ({"discord_client": MagicMock()}, {"discord_messages", "discord_history"}),
+            (
+                {"discord_client": MagicMock(), "server": MagicMock()},
+                {"discord_messages", "discord_history", "discord_channels"},
+            ),
+        ],
     )
-    def test_only_offered_with_a_client_and_asker(self, kwargs: dict[str, Any]) -> None:
-        assert "discord_messages" not in {
-            t.name for t in AskTools(MagicMock(), **kwargs).definitions()
-        }
+    def test_offered_with_a_client(
+        self, kwargs: dict[str, Any], offered: set[str]
+    ) -> None:
+        names = {t.name for t in AskTools(MagicMock(), **kwargs).definitions()}
+        assert {n for n in names if n.startswith("discord_")} == offered
 
     async def test_message_with_context_in_order(self, tools: AskTools) -> None:
         result = json.loads(
@@ -704,15 +714,187 @@ class TestDiscordMessages:
         self, tools: AskTools, channel: MagicMock
     ) -> None:
         channel.permissions_for.return_value = discord.Permissions.none()
-        with pytest.raises(ToolError, match="asker can't read"):
+        result = json.loads(
+            (await tools.discord_messages(DiscordMessagesInput(link=self.LINK))).text
+        )
+        assert [m["text"] for m in result["messages"]] == ["linked"]
+
+    async def test_dms_stay_closed(self, tools: AskTools) -> None:
+        dm = MagicMock(spec=discord.DMChannel)
+        assert tools.discord_client is not None
+        tools.discord_client.get_channel = MagicMock(return_value=dm)
+        with pytest.raises(ToolError, match="can't open"):
             await tools.discord_messages(DiscordMessagesInput(link=self.LINK))
-        channel.fetch_message.assert_not_awaited()
+        dm.fetch_message.assert_not_called()
 
     async def test_not_a_link(self, tools: AskTools) -> None:
         with pytest.raises(ToolError, match="Not a Discord message link"):
             await tools.discord_messages(
                 DiscordMessagesInput(link="https://example.com/channels/1/2/3")
             )
+
+
+class TestDiscordHistory:
+    @pytest.fixture
+    def channel(self) -> MagicMock:
+        # newest first, as Discord returns them unless asked for oldest first
+        stored = [_discord_message(i, f"m{i}") for i in (13, 12, 11, 10)]
+
+        def history(limit: int, oldest_first: bool = False, **_: Any) -> Any:
+            async def gen() -> Any:
+                for m in (stored[::-1] if oldest_first else stored)[:limit]:
+                    yield m
+
+            return gen()
+
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.name = "general"
+        channel.history = MagicMock(side_effect=history)
+        return channel
+
+    @pytest.fixture
+    def client(self, channel: MagicMock) -> MagicMock:
+        client = MagicMock()
+        client.get_channel = MagicMock(return_value=channel)
+        return client
+
+    @pytest.fixture
+    def tools(self, client: MagicMock) -> AskTools:
+        return AskTools(MagicMock(), discord_client=client)
+
+    async def test_newest_messages_read_in_order(
+        self, tools: AskTools, channel: MagicMock
+    ) -> None:
+        output = await tools.discord_history(DiscordHistoryInput(channel="2", limit=2))
+
+        result = json.loads(output.text)
+        assert result["channel"] == "general"
+        assert [m["text"] for m in result["messages"]] == ["m12", "m13"]
+        assert channel.history.call_args.kwargs["before"] is None
+
+    async def test_messages_after_a_time(
+        self, tools: AskTools, channel: MagicMock
+    ) -> None:
+        output = await tools.discord_history(
+            DiscordHistoryInput(channel="2", limit=2, after="2026-10-24T21:00:00")
+        )
+
+        assert [m["text"] for m in json.loads(output.text)["messages"]] == [
+            "m10",
+            "m11",
+        ]
+        kwargs = channel.history.call_args.kwargs
+        assert kwargs["after"] == datetime(2026, 10, 24, 21, tzinfo=UTC)
+        assert kwargs["oldest_first"]
+
+    async def test_pages_back_from_a_message(
+        self, tools: AskTools, channel: MagicMock
+    ) -> None:
+        await tools.discord_history(
+            DiscordHistoryInput(
+                channel="2", before="https://discord.com/channels/1/2/10"
+            )
+        )
+        assert channel.history.call_args.kwargs["before"].id == 10
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "https://discord.com/channels/1/2",
+            "https://discord.com/channels/1/2/10",
+            "<#2>",
+            "2",
+        ],
+    )
+    async def test_channel_refs(
+        self, tools: AskTools, client: MagicMock, ref: str
+    ) -> None:
+        await tools.discord_history(DiscordHistoryInput(channel=ref))
+        client.get_channel.assert_called_once_with(2)
+
+    async def test_not_a_channel(self, tools: AskTools) -> None:
+        with pytest.raises(ToolError, match="channel link, mention or ID"):
+            await tools.discord_history(DiscordHistoryInput(channel="general"))
+
+    async def test_channel_the_bot_cant_read(
+        self, tools: AskTools, channel: MagicMock
+    ) -> None:
+        channel.history.side_effect = discord.Forbidden(
+            MagicMock(status=403), "no access"
+        )
+        with pytest.raises(ToolError, match="can't read"):
+            await tools.discord_history(DiscordHistoryInput(channel="2"))
+
+
+class TestDiscordChannels:
+    @staticmethod
+    def _channel(
+        kind: type[Any],
+        channel_id: int,
+        name: str,
+        readable: bool = True,
+        **fields: Any,
+    ) -> MagicMock:
+        channel = MagicMock(spec=kind)
+        channel.id = channel_id
+        channel.name = name
+        channel.position = channel_id
+        perms = discord.Permissions.all() if readable else discord.Permissions.none()
+        channel.permissions_for.return_value = perms
+        for key, value in fields.items():
+            setattr(channel, key, value)
+        return channel
+
+    async def test_lists_what_the_bot_can_read(self) -> None:
+        category = self._channel(discord.CategoryChannel, 1, "Support")
+        general = self._channel(
+            discord.TextChannel,
+            2,
+            "general",
+            type=discord.ChannelType.text,
+            category=None,
+            topic="Chat",
+        )
+        support = self._channel(
+            discord.TextChannel,
+            3,
+            "node-help",
+            type=discord.ChannelType.text,
+            category=category,
+            topic=None,
+        )
+        hidden = self._channel(discord.TextChannel, 4, "secret", readable=False)
+        thread = self._channel(
+            discord.Thread,
+            5,
+            "Smoothing pool?",
+            type=discord.ChannelType.public_thread,
+            parent=support,
+        )
+        server = MagicMock()
+        server.channels = [category, general, support, hidden]
+        server.threads = [thread]
+        tools = AskTools(MagicMock(), discord_client=MagicMock(), server=server)
+
+        result = json.loads(await tools.discord_channels(NoInput()))
+
+        assert result == [
+            {"id": 2, "name": "general", "type": "text", "in": None, "topic": "Chat"},
+            {
+                "id": 3,
+                "name": "node-help",
+                "type": "text",
+                "in": "Support",
+                "topic": None,
+            },
+            {
+                "id": 5,
+                "name": "Smoothing pool?",
+                "type": "public_thread",
+                "in": "node-help",
+                "topic": None,
+            },
+        ]
 
 
 class TestGithubSearch:

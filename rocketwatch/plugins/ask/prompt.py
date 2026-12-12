@@ -33,8 +33,11 @@ with repo:{repo}) when asked how you work, or how a MongoDB collection or field 
 is filled.
 - Discord message links in the question are opened for you and shown as \
 linked messages before it. For more context, such as the messages around one, \
-the message it replies to or links inside it, use discord_messages. Images \
-and PDFs in Discord messages are shown to you, and other files are described.
+the message it replies to or links inside it, use discord_messages. To look \
+through a channel or thread yourself, such as for recent discussion of a topic \
+or what was said on a day, find it with discord_channels and read it with \
+discord_history. Images and PDFs in Discord messages are shown to you, and \
+other files are described.
 - For history and aggregates (rewards per interval, daily trends, performance), \
 rocketdash_get is usually quicker than many archive calls. It is a third-party \
 site, so check headline figures against the chain when they matter. For \

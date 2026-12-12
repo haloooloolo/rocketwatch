@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from io import BytesIO
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel
@@ -21,6 +22,53 @@ T = TypeVar("T", bound=BaseModel)
 class ImageInput:
     data: bytes
     media_type: str
+
+
+# the API's limit per side once a request holds more than 20 images
+MAX_IMAGE_SIDE = 2000
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_IMAGE_FORMATS = {
+    "PNG": "image/png",
+    "JPEG": "image/jpeg",
+    "GIF": "image/gif",
+    "WEBP": "image/webp",
+}
+_PLAIN_MODES = {"1", "L", "LA", "P", "RGB", "RGBA"}
+
+
+def prepare_image(data: bytes) -> ImageInput | None:
+    """data as an image the API can read, typed by its content rather than by
+    what a server claimed: as is if it's a plain still image within the limits,
+    else its first frame, scaled down and re-encoded. None if it can't be
+    decoded or is still over MAX_IMAGE_BYTES."""
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as img:
+            img.load()
+            media_type = _IMAGE_FORMATS.get(img.format or "")
+            if (
+                media_type is not None
+                and img.mode in _PLAIN_MODES
+                and not getattr(img, "is_animated", False)
+                and max(img.size) <= MAX_IMAGE_SIDE
+                and len(data) <= MAX_IMAGE_BYTES
+            ):
+                return ImageInput(data, media_type)
+            alpha = img.has_transparency_data
+            frame = img.convert("RGBA" if alpha else "RGB")
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    frame.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+    out = BytesIO()
+    if alpha:
+        frame.save(out, format="PNG", optimize=True)
+    else:
+        frame.save(out, format="JPEG", quality=90)
+    data = out.getvalue()
+    if len(data) > MAX_IMAGE_BYTES:
+        return None
+    return ImageInput(data, "image/png" if alpha else "image/jpeg")
 
 
 @dataclass(frozen=True)

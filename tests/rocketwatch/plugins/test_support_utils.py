@@ -1,4 +1,3 @@
-import re
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -12,8 +11,6 @@ from rocketwatch.plugins.support_utils import support_utils as su
 from rocketwatch.plugins.support_utils.support_utils import (
     AdminModal,
     AdminView,
-    DeletableView,
-    DeleteMessageButton,
     SupportGlobal,
     SupportUtils,
     _use,
@@ -368,7 +365,7 @@ class TestAdminModal:
         interaction.response.edit_message.assert_not_awaited()
 
 
-# --- AdminView / DeletableView / DeleteMessageButton ------------------------
+# --- AdminView -----------------------------------------------------------------
 
 
 class TestViewsAndButtons:
@@ -387,33 +384,3 @@ class TestViewsAndButtons:
         interaction.response.send_modal = AsyncMock()
         await view.edit.callback(interaction)
         interaction.response.send_modal.assert_not_awaited()
-
-    async def test_delete_button_authorized_deletes(self) -> None:
-        button = DeleteMessageButton(42)
-        interaction = MagicMock()
-        interaction.user.id = 42
-        interaction.message.delete = AsyncMock()
-        await button.callback(interaction)
-        interaction.message.delete.assert_awaited_once()
-
-    async def test_delete_button_unauthorized_noop(self) -> None:
-        button = DeleteMessageButton(42)
-        interaction = MagicMock()
-        interaction.user.id = 999
-        interaction.message.delete = AsyncMock()
-        await button.callback(interaction)
-        interaction.message.delete.assert_not_awaited()
-
-    async def test_delete_button_from_custom_id(self) -> None:
-        match = re.match(r"button:delete:(?P<id>\d+)", "button:delete:123")
-        assert match is not None
-        button = await DeleteMessageButton.from_custom_id(
-            MagicMock(), MagicMock(), match
-        )
-        assert button.user_id == 123
-
-    def test_deletable_view_has_delete_button(self) -> None:
-        user = MagicMock()
-        user.id = 7
-        view = DeletableView(user)
-        assert view.children

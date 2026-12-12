@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from typing import cast
 
 import discord
 from discord import File, Interaction, Message, ui
@@ -24,8 +25,8 @@ from rocketwatch.plugins.ask.messages import (
     component_texts,
     is_text,
     message_text,
+    open_channel,
     read_message,
-    readable_channel,
     take_image,
 )
 from rocketwatch.plugins.ask.prompt import build_system_prompt
@@ -35,6 +36,7 @@ from rocketwatch.utils.agent import PRICES, Turn, Usage, run_agent
 from rocketwatch.utils.config import cfg
 from rocketwatch.utils.embeds import CustomColors, Embed
 from rocketwatch.utils.llm import AnthropicProvider, create_provider
+from rocketwatch.utils.views import DeletableView, DeleteMessageButton
 from rocketwatch.utils.visibility import is_hidden
 
 log = logging.getLogger("rocketwatch.ask")
@@ -102,7 +104,7 @@ def usage_footer(usage: Usage) -> str:
 
 
 def render_answer(
-    answer: Answer, files: dict[str, bytes], footer_text: str
+    answer: Answer, files: dict[str, bytes], footer_text: str, asker_id: int
 ) -> tuple[ui.LayoutView, list[File]]:
     footer = f"-# {footer_text}"
     budget = MAX_MESSAGE_TEXT - len(footer)
@@ -143,7 +145,9 @@ def render_answer(
         if name in attached and name not in shown and not full:
             shown.append(name)
             items.append(ui.File(f"attachment://{name}"))
-    items.append(ui.TextDisplay(footer))
+    # dynamic items are typed for any view
+    delete = cast("ui.Item[ui.LayoutView]", DeleteMessageButton(asker_id))
+    items.append(ui.Section(ui.TextDisplay(footer), accessory=delete))
 
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(*items, accent_colour=CustomColors.ORANGE))
@@ -317,7 +321,7 @@ class Ask(commands.Cog):
                     self.bot.db,
                     cfg.secrets.github,
                     self.bot,
-                    reader=message.author,
+                    server=message.guild,
                     collections=None if owner else PUBLIC_COLLECTIONS,
                 )
                 async with asyncio.timeout(ANSWER_TIMEOUT):
@@ -339,6 +343,7 @@ class Ask(commands.Cog):
                     result.output,
                     {**result.files, **tools.files},
                     usage_footer(result.usage),
+                    message.author.id,
                 )
                 # the model writes what others ask for, so it mustn't ping anyone
                 sent = await message.reply(
@@ -360,7 +365,11 @@ class Ask(commands.Cog):
                     color=CustomColors.RED,
                 )
                 timeout.set_footer(text=usage_footer(usage))
-                await message.reply(embed=timeout, mention_author=False)
+                await message.reply(
+                    embed=timeout,
+                    view=DeletableView(message.author),
+                    mention_author=False,
+                )
                 return
             except Exception as err:
                 log.exception("Failed to answer question")
@@ -372,7 +381,11 @@ class Ask(commands.Cog):
                     color=CustomColors.RED,
                 )
                 error.set_footer(text=usage_footer(usage))
-                await message.reply(embed=error, mention_author=False)
+                await message.reply(
+                    embed=error,
+                    view=DeletableView(message.author),
+                    mention_author=False,
+                )
                 return
 
     @staticmethod
@@ -445,12 +458,12 @@ class Ask(commands.Cog):
     async def _linked_messages(
         self, message: Message
     ) -> list[tuple[str, Message | None]]:
-        """Each message linked in the question, or None where the asker can't
-        read it."""
+        """Each message linked in the question, or None where the bot can't
+        open it."""
         links = {m[0]: m.groups() for m in MESSAGE_LINK.finditer(message.content)}
         linked: list[tuple[str, Message | None]] = []
         for link, (channel_id, message_id) in list(links.items())[:MAX_LINKS]:
-            channel = await readable_channel(self.bot, message.author, int(channel_id))
+            channel = await open_channel(self.bot, int(channel_id))
             found: Message | None = None
             if channel is not None:
                 with contextlib.suppress(discord.HTTPException):
@@ -505,7 +518,7 @@ class Ask(commands.Cog):
             if is_text(att):
                 label += "\n" + data.decode(errors="replace")
             extras.append(label)
-            if image := take_image(att, data, budget):
+            if image := await take_image(att, data, budget):
                 images.images.append(image)
                 images.text += f"\n[Image {att.filename}]"
         if images.images:

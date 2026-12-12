@@ -16,6 +16,7 @@ from rocketwatch.utils.config import cfg
 from rocketwatch.utils.file import TextFile
 from rocketwatch.utils.retry import retry
 from rocketwatch.utils.rocketpool import rp
+from rocketwatch.utils.views import DeleteMessageButton
 
 log = logging.getLogger("rocketwatch.bot")
 
@@ -74,6 +75,8 @@ class RocketWatch(Bot):
 
     async def setup_hook(self) -> None:
         await rp.async_init()
+        # works on messages from before a restart, whichever plugin sent them
+        self.add_dynamic_items(DeleteMessageButton)
         await self._load_plugins()
 
     async def sync_commands(self) -> None:

@@ -28,10 +28,15 @@ from rocketwatch.utils.config import LLMConfig, cfg
 from rocketwatch.utils.embeds import CustomColors
 from rocketwatch.utils.llm import AnthropicProvider
 from tests.lib.discord_harness import make_bot, make_interaction, run_command
+from tests.lib.images import jpeg, png
+
+PNG = png()
+JPEG = jpeg()
 
 BOT_ID = 999
 OWNER_ID = 1  # make_cfg's owner
 STRANGER_ID = 7
+ASKER_ID = 5
 SERVER_ID = 1  # make_cfg's Rocket Pool server
 
 
@@ -51,7 +56,8 @@ def _components(view: discord.ui.LayoutView) -> list[dict[str, Any]]:
     while stack:
         node = stack.pop()
         flat.append(node)
-        stack.extend(reversed(node.get("components", [])))
+        children = [*node.get("components", []), *filter(None, [node.get("accessory")])]
+        stack.extend(reversed(children))
     return flat
 
 
@@ -216,7 +222,7 @@ class TestBuildTurns:
             author_id=STRANGER_ID,
             author_name="alice",
             attachments=[
-                _attachment("image/png", b"\x89PNG"),
+                _attachment("image/png", PNG),
                 _attachment("text/csv; charset=utf-8", b"a,b\n1,2", "data.csv"),
                 _attachment("application/zip", b"PK"),
             ],
@@ -302,7 +308,7 @@ class TestBuildTurns:
             attachments=[
                 _attachment("text/csv", b"node,stake\n0x1,5", "nodes.csv"),
                 _attachment("text/markdown", b"the full answer", "answer.md"),
-                _attachment("image/png", b"\x89PNG", "chart.png"),
+                _attachment("image/png", PNG, "chart.png"),
             ],
         )
         follow_up = _message("sort by stake", message_id=12, parent=answer)
@@ -317,24 +323,24 @@ class TestBuildTurns:
         # assistant turns can't hold images, so the chart follows in a user turn
         assert charts.role == "user"
         assert "chart.png" in charts.text
-        assert [i.data for i in charts.images] == [b"\x89PNG"]
-        assert files == {"nodes.csv": b"node,stake\n0x1,5", "chart.png": b"\x89PNG"}
+        assert [i.data for i in charts.images] == [PNG]
+        assert files == {"nodes.csv": b"node,stake\n0x1,5", "chart.png": PNG}
 
     async def test_question_images_come_before_older_ones(self, cog: Ask) -> None:
         first = _message(f"<@{BOT_ID}> chart it", message_id=10)
         charts = [
-            _attachment("image/png", b"\x89PNG", f"c{i}.png")
+            _attachment("image/png", PNG, f"c{i}.png")
             for i in range(ask_module.MAX_IMAGES)
         ]
         answer = _answer_message(11, parent=first, attachments=charts)
-        photo = _attachment("image/jpeg", b"\xff\xd8", "photo.jpg")
+        photo = _attachment("image/jpeg", JPEG, "photo.jpg")
         follow_up = _message(
             "like this one", message_id=12, parent=answer, attachments=[photo]
         )
 
         turns, files = await cog._build_turns(follow_up)
 
-        assert [i.data for i in turns[-1].images] == [b"\xff\xd8"]
+        assert [i.data for i in turns[-1].images] == [JPEG]
         assert sum(len(t.images) for t in turns) == ask_module.MAX_IMAGES
         # charts past the budget still reach the sandbox
         assert len(files) == ask_module.MAX_IMAGES
@@ -342,17 +348,17 @@ class TestBuildTurns:
     async def test_newer_answer_files_win_a_shared_name(self, cog: Ask) -> None:
         first = _message(f"<@{BOT_ID}> chart it", message_id=10)
         old = _answer_message(
-            11, parent=first, attachments=[_attachment("image/png", b"old", "c.png")]
+            11, parent=first, attachments=[_attachment("image/png", png(1), "c.png")]
         )
         again = _message("redo it", message_id=12, parent=old)
         new = _answer_message(
-            13, parent=again, attachments=[_attachment("image/png", b"new", "c.png")]
+            13, parent=again, attachments=[_attachment("image/png", png(2), "c.png")]
         )
         follow_up = _message("thanks", message_id=14, parent=new)
 
         _, files = await cog._build_turns(follow_up)
 
-        assert files == {"c.png": b"new"}
+        assert files == {"c.png": png(2)}
 
     async def test_linked_messages_are_context(self, cog: Ask) -> None:
         linked = _message("my earlier take", message_id=70, author_id=OWNER_ID)
@@ -374,12 +380,23 @@ class TestBuildTurns:
         channel.fetch_message.assert_awaited_once_with(70)
         assert turns[1].text.endswith(f"is {link} still right? {link}")
 
-    async def test_link_the_asker_cant_read_is_not_opened(self, cog: Ask) -> None:
+    async def test_link_the_asker_cant_read_is_opened(self, cog: Ask) -> None:
+        linked = _message("staff notes", message_id=70)
         channel = MagicMock(spec=discord.TextChannel)
         channel.permissions_for.return_value = discord.Permissions.none()
-        channel.fetch_message = AsyncMock()
+        channel.fetch_message = AsyncMock(return_value=linked)
         cog.bot.get_channel = MagicMock(return_value=channel)
         link = "https://discord.com/channels/1/2/70"
+
+        turns = await _turns(cog, _message(f"<@{BOT_ID}> what about {link}"))
+
+        assert turns[0].text.endswith("staff notes")
+
+    async def test_dm_link_is_not_opened(self, cog: Ask) -> None:
+        channel = MagicMock(spec=discord.DMChannel)
+        channel.fetch_message = AsyncMock()
+        cog.bot.get_channel = MagicMock(return_value=channel)
+        link = "https://discord.com/channels/@me/2/70"
 
         turns = await _turns(cog, _message(f"<@{BOT_ID}> what about {link}"))
 
@@ -411,7 +428,7 @@ class TestBuildTurns:
         assert "**Megapool deployed**\nnode 0x1" in context.text
 
     async def test_images_are_capped(self, cog: Ask) -> None:
-        images = [_attachment("image/jpeg", b"\xff\xd8") for _ in range(6)]
+        images = [_attachment("image/jpeg", JPEG) for _ in range(6)]
         turns = await _turns(cog, _message(f"<@{BOT_ID}> compare", attachments=images))
         assert len(turns[0].images) == ask_module.MAX_IMAGES
 
@@ -426,15 +443,28 @@ class TestBuildTurns:
 
 class TestRenderAnswer:
     def test_reply_is_one_card(self) -> None:
-        view, files = render_answer(_answer(), {}, footer_text="3 tool calls")
+        view, files = render_answer(
+            _answer(), {}, footer_text="3 tool calls", asker_id=ASKER_ID
+        )
         [card] = view.to_components()
         assert card["type"] == discord.ComponentType.container.value
         assert card["accent_color"] == CustomColors.ORANGE.value
         assert _texts(view) == ["There are **4,000** nodes.", "-# 3 tool calls"]
         assert files == []
 
+    def test_asker_can_delete_the_answer(self) -> None:
+        view, _ = render_answer(
+            _answer(), {}, footer_text="3 tool calls", asker_id=ASKER_ID
+        )
+        [button] = [
+            c
+            for c in _components(view)
+            if c["type"] == discord.ComponentType.button.value
+        ]
+        assert button["custom_id"] == f"button:delete:{ASKER_ID}"
+
     def test_gallery_and_downloads(self) -> None:
-        files = {"a.png": b"\x89PNG", "b.png": b"\x89PNG", "nodes.csv": b"x"}
+        files = {"a.png": PNG, "b.png": PNG, "nodes.csv": b"x"}
         view, attached = render_answer(
             _answer(
                 TextBlock(text="Charts:"),
@@ -443,6 +473,7 @@ class TestRenderAnswer:
             ),
             files,
             footer_text="1 tool calls",
+            asker_id=ASKER_ID,
         )
         components = _components(view)
         [gallery] = [
@@ -467,12 +498,15 @@ class TestRenderAnswer:
             _answer(TextBlock(text="  "), TextBlock(text="hi")),
             {},
             footer_text="1 tool calls",
+            asker_id=ASKER_ID,
         )
         assert _texts(view) == ["hi", "-# 1 tool calls"]
 
     def test_overlong_text_fits_and_full_text_is_attached(self) -> None:
         blocks = [TextBlock(text="x" * 3000), TextBlock(text="y" * 3000)]
-        view, attached = render_answer(_answer(*blocks), {}, footer_text="1 tool calls")
+        view, attached = render_answer(
+            _answer(*blocks), {}, footer_text="1 tool calls", asker_id=ASKER_ID
+        )
 
         assert sum(len(t) for t in _texts(view)) <= MAX_MESSAGE_TEXT
         assert _texts(view)[1].endswith("…")
@@ -481,7 +515,7 @@ class TestRenderAnswer:
         assert full.fp.read().decode() == "x" * 3000 + "\n\n" + "y" * 3000
 
     def test_attachments_fit_discords_limit_and_keep_the_full_text(self) -> None:
-        charts = {f"c{i}.png": b"\x89PNG" for i in range(12)}
+        charts = {f"c{i}.png": PNG for i in range(12)}
         csvs = {f"d{i}.csv": b"x" for i in range(3)}
         blocks = [
             TextBlock(text="x" * 5000),
@@ -492,6 +526,7 @@ class TestRenderAnswer:
             _answer(*blocks, attachments=list(csvs)),
             charts | csvs,
             footer_text="1 tool calls",
+            asker_id=ASKER_ID,
         )
 
         names = [f.filename for f in attached]
@@ -501,7 +536,10 @@ class TestRenderAnswer:
     def test_gallery_takes_other_image_types(self) -> None:
         files = {"photo.JPG": b"jpg", "chart.svg": b"<svg/>"}
         view, _ = render_answer(
-            _answer(ImagesBlock(images=list(files))), files, footer_text="1 tool calls"
+            _answer(ImagesBlock(images=list(files))),
+            files,
+            footer_text="1 tool calls",
+            asker_id=ASKER_ID,
         )
         [gallery] = [
             c
@@ -513,7 +551,9 @@ class TestRenderAnswer:
         ]
 
     def test_short_answer_has_no_full_text_file(self) -> None:
-        _, attached = render_answer(_answer(), {}, footer_text="1 tool calls")
+        _, attached = render_answer(
+            _answer(), {}, footer_text="1 tool calls", asker_id=ASKER_ID
+        )
         assert attached == []
 
 
@@ -561,7 +601,7 @@ class TestOnMessage:
                     attachments=["nodes.csv"],
                 ),
                 Usage(tool_calls=2),
-                files={"pie.png": b"\x89PNG"},
+                files={"pie.png": PNG},
             )
 
         run_agent = AsyncMock(side_effect=answer)
@@ -596,7 +636,7 @@ class TestOnMessage:
         answer = _answer_message(
             message.reply.return_value.id,
             parent=message,
-            attachments=[_attachment("image/png", b"\x89PNG", "pie.png")],
+            attachments=[_attachment("image/png", PNG, "pie.png")],
         )
 
         follow_up = _reply_to(answer, "only active ones")
@@ -764,7 +804,6 @@ class TestOnMessage:
         await cog.on_message(_message(f"<@{BOT_ID}> hi"))
         stranger, owner = (c.kwargs for c in tools.call_args_list)
         assert stranger["collections"] == PUBLIC_COLLECTIONS
-        assert stranger["reader"].id == STRANGER_ID
         assert owner["collections"] is None
 
     async def test_cost_is_capped_and_recorded(
