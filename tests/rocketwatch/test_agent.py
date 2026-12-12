@@ -3,8 +3,9 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx2
 import pytest
-from anthropic import omit
+from anthropic import BadRequestError, omit
 from anthropic.types.beta import (
     BetaBashCodeExecutionOutputBlock,
     BetaBashCodeExecutionResultBlock,
@@ -396,6 +397,58 @@ async def test_tool_images_reach_the_model(
     text, picture = tool_result["content"]
     assert text == {"type": "text", "text": "a chart"}
     assert picture["type"] == "image"
+
+
+def _media_error(*paths: str) -> BadRequestError:
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    details = {"error_code": "media_processing_failed", "paths": list(paths)}
+    body = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Could not process image",
+            "details": details,
+        },
+    }
+    return BadRequestError(
+        "Could not process image",
+        response=httpx2.Response(400, request=request),
+        body=body,
+    )
+
+
+async def test_unprocessable_images_are_left_out(
+    provider: AnthropicProvider, create: AsyncMock
+) -> None:
+    good, bad = ImageInput(b"good", "image/png"), ImageInput(b"bad", "image/png")
+    run = AsyncMock(return_value=ToolOutput("charts", [good, bad]))
+    create.side_effect = [
+        _tool_use(("t1", "echo", {"value": 1})),
+        _media_error("messages.2.content.0.content.2"),
+        _answer("seen one"),
+    ]
+
+    result = await run_agent(
+        provider, "sys", [Turn("user", "q")], [_echo_tool(run)], Reply
+    )
+
+    assert result.output.answer == "seen one"
+    [[tool_result]] = _tool_results(create)
+    text, picture, note = tool_result["content"]
+    assert text["text"] == "charts"
+    assert picture["type"] == "image"
+    assert note["type"] == "text"
+    assert "couldn't process" in note["text"]
+
+
+async def test_other_bad_requests_still_fail(
+    provider: AnthropicProvider, create: AsyncMock
+) -> None:
+    create.side_effect = [_media_error("messages.0.content.0")]
+
+    # the path leads to text, not media, so there's nothing to leave out
+    with pytest.raises(BadRequestError):
+        await run_agent(provider, "sys", [Turn("user", "q")], [], Reply)
 
 
 async def test_scripts_get_only_text(

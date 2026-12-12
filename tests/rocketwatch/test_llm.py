@@ -1,19 +1,24 @@
 import base64
 import dataclasses
+from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from PIL import Image
 from pydantic import BaseModel
 
 from rocketwatch.utils.config import LLMConfig
 from rocketwatch.utils.llm import (
+    MAX_IMAGE_SIDE,
     AnthropicProvider,
     DocumentInput,
     GoogleProvider,
     ImageInput,
     OpenAIProvider,
     create_provider,
+    prepare_image,
 )
+from tests.lib.images import encode, png
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 JPEG_BYTES = b"\xff\xd8\xff" + b"\x00" * 16
@@ -304,3 +309,61 @@ class TestGoogleProvider:
 
         result = await provider.complete_structured("sys", "msg", _Verdict)
         assert result == _Verdict(verdict="scam")
+
+
+# ---- prepare_image --------------------------------------------------------
+
+
+def _decode(image: ImageInput) -> Image.Image:
+    return Image.open(BytesIO(image.data))
+
+
+class TestPrepareImage:
+    def test_plain_image_is_kept_as_is(self) -> None:
+        data = png()
+        assert prepare_image(data) == ImageInput(data, "image/png")
+
+    def test_type_comes_from_the_content(self) -> None:
+        data = encode(Image.new("RGB", (4, 4)), "WEBP")
+        image = prepare_image(data)
+        assert image is not None
+        assert image.media_type == "image/webp"
+
+    def test_undecodable_data_is_dropped(self) -> None:
+        assert prepare_image(b"<html>not found</html>") is None
+        assert prepare_image(png()[:20]) is None
+
+    def test_animation_becomes_its_first_frame(self) -> None:
+        frames = [Image.new("RGB", (4, 4), c) for c in ("red", "blue")]
+        data = encode(frames[0], "GIF", save_all=True, append_images=frames[1:])
+
+        image = prepare_image(data)
+
+        assert image is not None
+        decoded = _decode(image)
+        assert not getattr(decoded, "is_animated", False)
+        red, _, blue = decoded.convert("RGB").getpixel((0, 0))
+        assert red > 200 and blue < 50
+
+    def test_large_image_is_scaled_down(self) -> None:
+        image = prepare_image(png(size=(4 * MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)))
+
+        assert image is not None
+        assert _decode(image).size == (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE // 4)
+
+    def test_unusual_color_mode_is_converted(self) -> None:
+        data = encode(Image.new("CMYK", (4, 4)), "JPEG")
+
+        image = prepare_image(data)
+
+        assert image is not None
+        assert _decode(image).mode == "RGB"
+
+    def test_transparency_survives_conversion(self) -> None:
+        data = encode(Image.new("RGBA", (4, 4), (0, 0, 0, 0)), "TIFF")
+
+        image = prepare_image(data)
+
+        assert image is not None
+        assert image.media_type == "image/png"
+        assert _decode(image).getpixel((0, 0))[3] == 0

@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from typing import Any, cast
 
 import discord
 from discord import File, Interaction, Message, ui
@@ -24,8 +25,8 @@ from rocketwatch.plugins.ask.messages import (
     component_texts,
     is_text,
     message_text,
+    open_channel,
     read_message,
-    readable_channel,
     take_image,
 )
 from rocketwatch.plugins.ask.prompt import build_system_prompt
@@ -35,6 +36,7 @@ from rocketwatch.utils.agent import PRICES, Turn, Usage, run_agent
 from rocketwatch.utils.config import cfg
 from rocketwatch.utils.embeds import CustomColors, Embed
 from rocketwatch.utils.llm import AnthropicProvider, create_provider
+from rocketwatch.utils.views import DeletableView, DeleteMessageButton
 from rocketwatch.utils.visibility import is_hidden
 
 log = logging.getLogger("rocketwatch.ask")
@@ -60,6 +62,12 @@ BROKE = "<:pepepoor:1146668400169472063>"
 MAX_LINKS = 3
 MIN_RUN_COST = 0.25
 CONFIRM_TIMEOUT = 10 * 60
+MAX_CHOICES = 5
+# Discord's limit for a button label
+MAX_CHOICE_LABEL = 80
+CHOICE_PREFIX = "ask:choice:"
+# what a click posts, which reads back as a reply from whoever clicked
+CHOICE_REPLY = re.compile(r"<@!?(\d+)> chose: (.+)", re.S)
 
 
 class TextBlock(BaseModel):
@@ -76,6 +84,14 @@ class Answer(BaseModel):
     blocks: list[TextBlock | ImagesBlock]
     attachments: list[str] = Field(
         description="Filenames from save_file or OUTPUT_DIR offered as downloads"
+    )
+    asks_back: bool = Field(
+        False, description="Whether the reply ends with a question for the asker"
+    )
+    choices: list[str] = Field(
+        default_factory=list,
+        description=f"Up to {MAX_CHOICES} short answers to that question, shown as "
+        "buttons; empty for an open question",
     )
 
 
@@ -101,8 +117,43 @@ def usage_footer(usage: Usage) -> str:
     return " · ".join(parts)
 
 
+class ChoiceButton(
+    ui.DynamicItem[ui.Button[Any]],
+    template=CHOICE_PREFIX + r"(?P<asker>\d+):(?P<index>\d+)",
+):
+    """One of the answers the agent offered to its own question."""
+
+    def __init__(self, asker_id: int, index: int, label: str) -> None:
+        super().__init__(
+            ui.Button(
+                label=label,
+                style=discord.ButtonStyle.primary,
+                custom_id=f"{CHOICE_PREFIX}{asker_id}:{index}",
+            )
+        )
+        self.asker_id = asker_id
+        self.label = label
+
+    @classmethod
+    async def from_custom_id(
+        cls, interaction: Interaction[Any], item: ui.Item[Any], match: re.Match[str]
+    ) -> "ChoiceButton":
+        label = item.label if isinstance(item, ui.Button) else None
+        return cls(int(match["asker"]), int(match["index"]), label or "")
+
+    async def callback(self, interaction: Interaction[Any]) -> None:
+        if interaction.user.id != self.asker_id:
+            await interaction.response.send_message(
+                "Only the person who asked can choose.", ephemeral=True
+            )
+            return
+        cog = interaction.client.get_cog(Ask.__cog_name__)
+        if isinstance(cog, Ask) and interaction.message is not None:
+            await cog.choose(interaction, interaction.message, self.label)
+
+
 def render_answer(
-    answer: Answer, files: dict[str, bytes], footer_text: str
+    answer: Answer, files: dict[str, bytes], footer_text: str, asker_id: int
 ) -> tuple[ui.LayoutView, list[File]]:
     footer = f"-# {footer_text}"
     budget = MAX_MESSAGE_TEXT - len(footer)
@@ -143,7 +194,16 @@ def render_answer(
         if name in attached and name not in shown and not full:
             shown.append(name)
             items.append(ui.File(f"attachment://{name}"))
-    items.append(ui.TextDisplay(footer))
+    labels = [c.strip()[:MAX_CHOICE_LABEL] for c in answer.choices if c.strip()]
+    if labels := list(dict.fromkeys(labels))[:MAX_CHOICES]:
+        # dynamic items are typed for any view
+        buttons = (
+            cast("ui.Item[ui.LayoutView]", ChoiceButton(asker_id, i, label))
+            for i, label in enumerate(labels)
+        )
+        items.append(ui.ActionRow(*buttons))
+    delete = cast("ui.Item[ui.LayoutView]", DeleteMessageButton(asker_id))
+    items.append(ui.Section(ui.TextDisplay(footer), accessory=delete))
 
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(*items, accent_colour=CustomColors.ORANGE))
@@ -211,6 +271,9 @@ class Ask(commands.Cog):
         self.traces = AnswerTraces(bot.db["ask_traces"])
         self.running: set[int] = set()
 
+    async def cog_unload(self) -> None:
+        self.bot.remove_dynamic_items(ChoiceButton)
+
     @command()
     async def agent_info(self, interaction: Interaction) -> None:
         """Show the agent's model and what it has spent"""
@@ -271,7 +334,7 @@ class Ask(commands.Cog):
         if not self._in_server(message):
             await self._react(message, SHRUG)
             return
-        if self._names_bot(message):
+        if self._names_bot(message) or await self._answers_question(message):
             await self._answer(message)
             return
         # no point asking about a reply that couldn't be answered anyway
@@ -286,13 +349,71 @@ class Ask(commands.Cog):
             "Do you want me to respond?", view=view, mention_author=False
         )
 
+    async def _answers_question(self, message: Message) -> bool:
+        """Whether message replies to an answer that asked its author something."""
+        parent = await self._parent(message)
+        if parent is None or not self._is_answer(parent):
+            return False
+        try:
+            asker = await self.traces.asker_if_asked_back(parent.id)
+        except PyMongoError:
+            log.exception("Failed to look up an answer's trace")
+            return False
+        return asker == message.author.id
+
+    async def choose(
+        self, interaction: Interaction[Any], answer: Message, label: str
+    ) -> None:
+        """Answers the option the asker clicked, as if they had replied with it."""
+        if interaction.user.id in self.running:
+            await interaction.response.send_message(
+                "Wait for your current question first.", ephemeral=True
+            )
+            return
+        if not await self.budget.can_start():
+            await interaction.response.send_message(
+                "I'm out of budget for today.", ephemeral=True
+            )
+            return
+        # each question is answered once
+        view = ui.LayoutView.from_message(answer, timeout=None)
+        for item in view.walk_children():
+            if isinstance(item, ui.Button) and (item.custom_id or "").startswith(
+                CHOICE_PREFIX
+            ):
+                item.disabled = True
+        await interaction.response.edit_message(view=view)
+        choice = await answer.reply(
+            f"{interaction.user.mention} chose: {label}",
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await self._answer(choice, interaction.user)
+
+    def _choice(self, message: Message) -> tuple[str, str] | None:
+        """Who picked which option, if message is a click's reply."""
+        assert self.bot.user is not None
+        if message.author.id != self.bot.user.id:
+            return None
+        if (match := CHOICE_REPLY.fullmatch(message.content)) is None:
+            return None
+        user_id = int(match[1])
+        name = next(
+            (u.display_name for u in message.mentions if u.id == user_id), "The asker"
+        )
+        return name, match[2]
+
     @staticmethod
     async def _react(message: Message, emoji: str) -> None:
         with contextlib.suppress(discord.HTTPException):
             await message.add_reaction(emoji)
 
-    async def _answer(self, message: Message) -> None:
-        if message.author.id in self.running:
+    async def _answer(
+        self, message: Message, asker: discord.User | discord.Member | None = None
+    ) -> None:
+        """Answers message for asker, its author unless it's a click's reply."""
+        asker = asker or message.author
+        if asker.id in self.running:
             await self._react(message, BUSY)
             return
         key = object()
@@ -301,27 +422,33 @@ class Ask(commands.Cog):
             await self._react(message, BROKE)
             return
 
-        self.running.add(message.author.id)
+        self.running.add(asker.id)
         usage = Usage()
         try:
-            await self._run(message, usage, max_cost)
+            await self._run(message, asker, usage, max_cost)
         finally:
-            self.running.discard(message.author.id)
+            self.running.discard(asker.id)
             await self.budget.settle(key, usage.cost)
 
-    async def _run(self, message: Message, usage: Usage, max_cost: float) -> None:
-        owner = message.author.id == cfg.discord.owner.user_id
+    async def _run(
+        self,
+        message: Message,
+        asker: discord.User | discord.Member,
+        usage: Usage,
+        max_cost: float,
+    ) -> None:
+        owner = asker.id == cfg.discord.owner.user_id
         async with message.channel.typing():
             try:
                 tools = AskTools(
                     self.bot.db,
                     cfg.secrets.github,
                     self.bot,
-                    reader=message.author,
+                    server=message.guild,
                     collections=None if owner else PUBLIC_COLLECTIONS,
                 )
                 async with asyncio.timeout(ANSWER_TIMEOUT):
-                    turns, answer_files = await self._build_turns(message)
+                    turns, answer_files = await self._build_turns(message, asker)
                     result = await run_agent(
                         self.llm,
                         self.system_prompt,
@@ -339,6 +466,7 @@ class Ask(commands.Cog):
                     result.output,
                     {**result.files, **tools.files},
                     usage_footer(result.usage),
+                    asker.id,
                 )
                 # the model writes what others ask for, so it mustn't ping anyone
                 sent = await message.reply(
@@ -348,7 +476,12 @@ class Ask(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 try:
-                    await self.traces.save(sent.id, message.author.id, result.calls)
+                    await self.traces.save(
+                        sent.id,
+                        asker.id,
+                        result.calls,
+                        asks_back=result.output.asks_back,
+                    )
                 except PyMongoError:
                     log.exception("Failed to save the tool calls of an answer")
             except TimeoutError:
@@ -360,7 +493,11 @@ class Ask(commands.Cog):
                     color=CustomColors.RED,
                 )
                 timeout.set_footer(text=usage_footer(usage))
-                await message.reply(embed=timeout, mention_author=False)
+                await message.reply(
+                    embed=timeout,
+                    view=DeletableView(asker),
+                    mention_author=False,
+                )
                 return
             except Exception as err:
                 log.exception("Failed to answer question")
@@ -372,7 +509,11 @@ class Ask(commands.Cog):
                     color=CustomColors.RED,
                 )
                 error.set_footer(text=usage_footer(usage))
-                await message.reply(embed=error, mention_author=False)
+                await message.reply(
+                    embed=error,
+                    view=DeletableView(asker),
+                    mention_author=False,
+                )
                 return
 
     @staticmethod
@@ -390,7 +531,7 @@ class Ask(commands.Cog):
             return None
 
     async def _build_turns(
-        self, message: Message
+        self, message: Message, asker: discord.User | discord.Member | None = None
     ) -> tuple[list[Turn], dict[str, bytes]]:
         """The conversation for the model, and the files attached to earlier
         answers in it, for the sandbox."""
@@ -401,15 +542,22 @@ class Ask(commands.Cog):
         def user_turn(content: MessageContent) -> Turn:
             return Turn("user", content.text, content.images, content.documents)
 
+        asker = asker or message.author
         # built newest first, so the question's own media gets the budget first
         budget = MediaBudget(MAX_IMAGES, MAX_DOCUMENTS)
-        question = await read_message(
-            message, budget, text=self._without_bot_mention(message)
-        )
+        if (choice := self._choice(message)) is not None:
+            name, picked = choice
+            question = MessageContent(picked)
+            label = f"{name} picked one of the answers you offered"
+        else:
+            question = await read_message(
+                message, budget, text=self._without_bot_mention(message)
+            )
+            label = f"Question from {asker.display_name}"
         now = datetime.now(UTC)
         question.text = (
             f"Current time: {now:%Y-%m-%d %H:%M} UTC (unix {int(now.timestamp())})\n\n"
-            f"[Question from {message.author.display_name}]\n{question.text}"
+            f"[{label}]\n{question.text}"
         )
         turns = [user_turn(question)]
 
@@ -429,7 +577,7 @@ class Ask(commands.Cog):
                 files = attached | files
                 if images.images:
                     turns.append(user_turn(images))
-                note = await self.traces.note(m.id, m.created_at, message.author.id)
+                note = await self.traces.note(m.id, m.created_at, asker.id)
                 turns.append(Turn("user", note))
                 turns.append(Turn("assistant", text))
                 continue
@@ -445,12 +593,12 @@ class Ask(commands.Cog):
     async def _linked_messages(
         self, message: Message
     ) -> list[tuple[str, Message | None]]:
-        """Each message linked in the question, or None where the asker can't
-        read it."""
+        """Each message linked in the question, or None where the bot can't
+        open it."""
         links = {m[0]: m.groups() for m in MESSAGE_LINK.finditer(message.content)}
         linked: list[tuple[str, Message | None]] = []
         for link, (channel_id, message_id) in list(links.items())[:MAX_LINKS]:
-            channel = await readable_channel(self.bot, message.author, int(channel_id))
+            channel = await open_channel(self.bot, int(channel_id))
             found: Message | None = None
             if channel is not None:
                 with contextlib.suppress(discord.HTTPException):
@@ -471,10 +619,15 @@ class Ask(commands.Cog):
     ) -> MessageContent:
         """A message for context, labeled with who wrote it and when."""
         assert self.bot.user is not None
+        at = f"at <t:{int(message.created_at.timestamp())}>"
+        if not link and (choice := self._choice(message)) is not None:
+            name, picked = choice
+            return MessageContent(
+                f"[{name} picked one of the answers you offered {at}]\n{picked}"
+            )
         content = await read_message(
             message, budget, text=self._without_bot_mention(message)
         )
-        at = f"at <t:{int(message.created_at.timestamp())}>"
         name = message.author.display_name
         if link:
             label = f"Linked message {link} from {name} {at}"
@@ -505,7 +658,7 @@ class Ask(commands.Cog):
             if is_text(att):
                 label += "\n" + data.decode(errors="replace")
             extras.append(label)
-            if image := take_image(att, data, budget):
+            if image := await take_image(att, data, budget):
                 images.images.append(image)
                 images.text += f"\n[Image {att.filename}]"
         if images.images:
@@ -521,4 +674,6 @@ async def setup(bot: RocketWatch) -> None:
         return
     if llm.model not in PRICES:
         log.warning("No prices for %s, so it's charged at the top rate", llm.model)
+    # works on answers from before a restart
+    bot.add_dynamic_items(ChoiceButton)
     await bot.add_cog(Ask(bot, llm))

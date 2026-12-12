@@ -1,8 +1,13 @@
+import logging
+import re
 from abc import abstractmethod
+from typing import Any
 
-from discord import ButtonStyle, Interaction, ui
+from discord import ButtonStyle, Interaction, Member, User, ui
 
 from rocketwatch.utils.embeds import Embed
+
+log = logging.getLogger("rocketwatch.views")
 
 
 class PageView(ui.View):
@@ -86,3 +91,40 @@ class PageView(ui.View):
     ) -> None:
         modal = self.JumpToModal(self)
         await interaction.response.send_modal(modal)
+
+
+class DeleteMessageButton(
+    ui.DynamicItem[ui.Button[Any]],
+    template=r"button:delete:(?P<id>\d+)",
+):
+    def __init__(self, user_id: int) -> None:
+        super().__init__(
+            ui.Button(
+                emoji="<:delete:1364953621191721002>",
+                style=ButtonStyle.gray,
+                custom_id=f"button:delete:{user_id}",
+            )
+        )
+        self.user_id = user_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: Interaction[Any],
+        item: ui.Item[Any],
+        match: re.Match[str],
+    ) -> "DeleteMessageButton":
+        return cls(int(match["id"]))
+
+    async def callback(self, interaction: Interaction[Any]) -> None:
+        if (interaction.user.id == self.user_id) and interaction.message:
+            await interaction.message.delete()
+            log.warning(
+                f"Message deleted by {interaction.user} in {interaction.channel}"
+            )
+
+
+class DeletableView(ui.View):
+    def __init__(self, user: User | Member) -> None:
+        super().__init__(timeout=None)
+        self.add_item(DeleteMessageButton(user.id))

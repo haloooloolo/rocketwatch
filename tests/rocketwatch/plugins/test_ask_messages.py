@@ -8,6 +8,9 @@ import pytest
 from rocketwatch.plugins.ask import messages
 from rocketwatch.plugins.ask.messages import MediaBudget, read_message
 from rocketwatch.utils.llm import ImageInput
+from tests.lib.images import png
+
+PNG = png()
 
 
 def _message(content: str = "", **fields: Any) -> MagicMock:
@@ -89,7 +92,7 @@ async def test_every_embed_part(downloads: AsyncMock) -> None:
 
 
 async def test_embed_copy_of_an_attachment_is_read_once(downloads: AsyncMock) -> None:
-    chart = _attachment("chart.png", "image/png")
+    chart = _attachment("chart.png", "image/png", PNG)
     embed = discord.Embed(description="event")
     # Discord points the embed at the uploaded file once the message is sent
     embed.set_image(url=f"{chart.url}?ex=abc")
@@ -121,7 +124,7 @@ async def test_embed_copy_of_an_attachment_is_read_once(downloads: AsyncMock) ->
         ),
         (
             _attachment(
-                "secret.png", "image/png", is_spoiler=MagicMock(return_value=True)
+                "secret.png", "image/png", PNG, is_spoiler=MagicMock(return_value=True)
             ),
             "[Image secret.png (spoiler)]",
         ),
@@ -135,8 +138,8 @@ async def test_pdfs_and_images_go_to_the_model_within_budget() -> None:
     files = [
         _attachment("audit.pdf", "application/pdf", b"%PDF"),
         _attachment("extra.pdf", "application/pdf", b"%PDF"),
-        _attachment("a.png", "image/png"),
-        _attachment("b.png", "image/png"),
+        _attachment("a.png", "image/png", PNG),
+        _attachment("b.png", "image/png", PNG),
     ]
     budget = MediaBudget(images=1, documents=1)
 
@@ -198,7 +201,7 @@ async def test_forwarded_message_shares_the_budget() -> None:
     snapshot.embeds = []
     snapshot.components = []
     snapshot.stickers = []
-    snapshot.attachments = [_attachment("shot.png", "image/png")]
+    snapshot.attachments = [_attachment("shot.png", "image/png", PNG)]
     budget = MediaBudget(images=1, documents=0)
 
     content = await read_message(_message("fyi", message_snapshots=[snapshot]), budget)

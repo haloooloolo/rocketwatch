@@ -19,12 +19,13 @@ from web3.exceptions import ContractLogicError
 from web3.types import RPCEndpoint
 
 from rocketwatch.plugins.ask.messages import (
+    CHANNEL_LINK,
     MESSAGE_LINK,
     USAGE_LINE,
     MediaBudget,
     MessageContent,
+    open_channel,
     read_message,
-    readable_channel,
 )
 from rocketwatch.plugins.collateral.collateral import get_node_collateral_data
 from rocketwatch.plugins.signaling.signaling import Proposal, Signaling
@@ -48,7 +49,7 @@ MAX_TIME_MS = 30_000
 MAX_LOG_BLOCK_RANGE = 100_000
 MAX_EVENT_BLOCK_RANGE = 1_000_000
 MAX_MULTICALL = 500
-MAX_DISCORD_MESSAGES = 25
+MAX_DISCORD_HISTORY = 100
 MAX_DISCORD_IMAGES = 4
 MAX_DISCORD_DOCUMENTS = 1
 MAX_FILES = 10
@@ -404,19 +405,25 @@ class ContractEventsInput(ContractInput):
     )
 
 
-class DiscordMessagesInput(BaseModel):
-    link: str = Field(description="Discord message link")
-    before: int = Field(
-        0,
-        ge=0,
-        le=MAX_DISCORD_MESSAGES,
-        description="Also return up to this many earlier messages in the channel",
+class DiscordHistoryInput(BaseModel):
+    channel: str | None = Field(
+        None,
+        description="Channel or thread link, <#id> mention or ID; not needed "
+        "when around, before or after is a message link",
     )
-    after: int = Field(
-        0,
-        ge=0,
-        le=MAX_DISCORD_MESSAGES,
-        description="Also return up to this many later messages in the channel",
+    limit: int = Field(25, ge=1, le=MAX_DISCORD_HISTORY)
+    around: str | None = Field(
+        None,
+        description="Message link or ISO time: the messages around it, the "
+        "linked message included. With limit 1, just that message",
+    )
+    before: str | None = Field(
+        None,
+        description="Only messages before this ISO time or message link; the "
+        "newest ones if around, before and after are all left out",
+    )
+    after: str | None = Field(
+        None, description="Only messages after this ISO time or message link"
     )
 
 
@@ -579,6 +586,49 @@ def _discord_message(
     }
 
 
+def _history_channel(args: DiscordHistoryInput) -> int:
+    if args.channel is not None:
+        ref = args.channel.strip()
+        match = CHANNEL_LINK.match(ref) or re.fullmatch(r"<#(\d+)>|(\d+)", ref)
+        if match is None:
+            raise ToolError("Expected a channel link, mention or ID")
+        return int(next(g for g in match.groups() if g))
+    for value in (args.around, args.before, args.after):
+        if value is not None and (match := MESSAGE_LINK.fullmatch(value.strip())):
+            return int(match[1])
+    raise ToolError("Name the channel, or give a message link")
+
+
+def _history_bound(value: str | None) -> discord.Object | datetime | None:
+    if value is None:
+        return None
+    if match := MESSAGE_LINK.fullmatch(value.strip()):
+        return discord.Object(int(match[2]))
+    return _to_datetime(value)
+
+
+async def _read_messages(
+    messages: list[discord.Message],
+    header: dict[str, Any],
+    first: discord.Message | None = None,
+) -> ToolOutput:
+    """messages as the model sees them, with images and PDFs while the budget
+    lasts; first gets the first pick of those."""
+    budget = MediaBudget(MAX_DISCORD_IMAGES, MAX_DISCORD_DOCUMENTS)
+    read: dict[int, MessageContent] = {}
+    for m in [first, *messages] if first is not None else messages:
+        if m.id not in read:
+            read[m.id] = await read_message(m, budget)
+    text = _dump(
+        {**header, "messages": [_discord_message(m, read[m.id]) for m in messages]}
+    )
+    return ToolOutput(
+        text,
+        [img for m in messages for img in read[m.id].images],
+        [doc for m in messages for doc in read[m.id].documents],
+    )
+
+
 class AskTools:
     """The read-only tools for one question, and the files it produces."""
 
@@ -587,16 +637,16 @@ class AskTools:
         db: AsyncDatabase[dict[str, Any]],
         github_token: str = "",
         discord_client: discord.Client | None = None,
-        reader: discord.abc.User | None = None,
+        server: discord.Guild | None = None,
         collections: Collection[str] | None = None,
     ) -> None:
-        """reader is who asked: discord_messages only opens channels they can
-        read, and is offered only with one. collections limits MongoDB access;
+        """The Discord tools read whatever the bot can; server is the one whose
+        channels discord_channels lists. collections limits MongoDB access;
         None allows all."""
         self.db = db
         self.github_token = github_token
         self.discord_client = discord_client
-        self.reader = reader
+        self.server = server
         self.collections = collections
         self.files: dict[str, bytes] = {}
 
@@ -758,20 +808,32 @@ class AskTools:
                 self.signaling_votes,
             ),
         ]
-        if self.discord_client is not None and self.reader is not None:
+        if self.discord_client is not None:
+            tools += [
+                AgentTool(
+                    "discord_history",
+                    "Read Discord messages, oldest first: a linked message and "
+                    "those around it, a channel or thread's newest messages, or "
+                    "those before or after a time or message. You get text, embeds, "
+                    "polls, forwarded messages and attachments, with up to "
+                    f"{MAX_DISCORD_IMAGES} images and {MAX_DISCORD_DOCUMENTS} PDF "
+                    "shown, a linked message's first. Each message comes with its "
+                    "own link and the link of the message it replies to, so reply "
+                    "chains and links found in messages can be followed with "
+                    "further calls. Page back by passing the first message's link "
+                    "as before.",
+                    DiscordHistoryInput,
+                    self.discord_history,
+                ),
+            ]
+        if self.discord_client is not None and self.server is not None:
             tools.append(
                 AgentTool(
-                    "discord_messages",
-                    "Read a Discord message by its link, optionally with up to "
-                    f"{MAX_DISCORD_MESSAGES} messages before or after it in the same "
-                    "channel: text, embeds, polls, forwarded messages and "
-                    f"attachments, with up to {MAX_DISCORD_IMAGES} images and "
-                    f"{MAX_DISCORD_DOCUMENTS} PDF shown. Each message comes with its "
-                    "own link and the link of the message it replies to, so reply "
-                    "chains and links found in messages can be followed with further "
-                    "calls. Only works for channels the asker can read.",
-                    DiscordMessagesInput,
-                    self.discord_messages,
+                    "discord_channels",
+                    "List the server's channels and active threads the bot can "
+                    "read, with their IDs, categories and topics.",
+                    NoInput,
+                    self.discord_channels,
                 )
             )
         if self.github_token:
@@ -910,53 +972,73 @@ class AskTools:
             }
         )
 
-    async def discord_messages(self, args: DiscordMessagesInput) -> ToolOutput:
-        assert self.discord_client is not None and self.reader is not None
-        if (match := MESSAGE_LINK.fullmatch(args.link.strip())) is None:
-            raise ToolError("Not a Discord message link")
-        channel_id, message_id = int(match[1]), int(match[2])
-        channel = await readable_channel(self.discord_client, self.reader, channel_id)
+    async def _channel(self, channel_id: int) -> discord.abc.Messageable:
+        assert self.discord_client is not None
+        channel = await open_channel(self.discord_client, channel_id)
         if channel is None:
-            raise ToolError("The asker can't read that channel")
+            raise ToolError("The bot can't open that channel")
+        return channel
+
+    async def discord_history(self, args: DiscordHistoryInput) -> ToolOutput:
+        if args.around is not None and (args.before or args.after):
+            raise ToolError("Use around on its own, or before and after")
+        channel = await self._channel(_history_channel(args))
+        around, before, after = (
+            _history_bound(v) for v in (args.around, args.before, args.after)
+        )
+        target: discord.Message | None = None
         try:
-            target = await channel.fetch_message(message_id)
-            earlier = (
-                [m async for m in channel.history(limit=args.before, before=target)]
-                if args.before
-                else []
-            )
-            later = (
-                [
-                    m
-                    async for m in channel.history(
-                        limit=args.after, after=target, oldest_first=True
-                    )
-                ]
-                if args.after
-                else []
-            )
+            if isinstance(around, discord.Object):
+                target = await channel.fetch_message(around.id)
+            if target is not None and args.limit == 1:
+                messages = [target]
+            elif around is not None:
+                history = channel.history(
+                    limit=args.limit, around=target or around, oldest_first=True
+                )
+                messages = [m async for m in history]
+            elif after is not None:
+                history = channel.history(
+                    limit=args.limit, before=before, after=after, oldest_first=True
+                )
+                messages = [m async for m in history]
+            else:
+                history = channel.history(limit=args.limit, before=before)
+                messages = [m async for m in history][::-1]
         except discord.Forbidden:
             raise ToolError("The bot can't read that channel") from None
         except discord.NotFound:
             raise ToolError("No such message") from None
-        messages = [*reversed(earlier), target, *later]
-        budget = MediaBudget(MAX_DISCORD_IMAGES, MAX_DISCORD_DOCUMENTS)
-        # the linked message gets the first pick of images and PDFs
-        read = {target.id: await read_message(target, budget)}
-        for m in messages:
-            if m.id not in read:
-                read[m.id] = await read_message(m, budget)
-        text = _dump(
-            {
-                "linked": target.jump_url,
-                "messages": [_discord_message(m, read[m.id]) for m in messages],
+        name = getattr(channel, "name", None)
+        # a linked message gets the first pick of images and PDFs
+        return await _read_messages(messages, {"channel": name}, target)
+
+    async def discord_channels(self, _: NoInput) -> str:
+        assert self.server is not None
+        me = self.server.me
+
+        def entry(channel: discord.abc.GuildChannel | discord.Thread) -> dict[str, Any]:
+            parent = (
+                channel.parent
+                if isinstance(channel, discord.Thread)
+                else channel.category
+            )
+            return {
+                "id": channel.id,
+                "name": channel.name,
+                "type": str(channel.type),
+                "in": parent.name if parent is not None else None,
+                "topic": getattr(channel, "topic", None),
             }
-        )
-        return ToolOutput(
-            text,
-            [img for m in messages for img in read[m.id].images],
-            [doc for m in messages for doc in read[m.id].documents],
-        )
+
+        channels: list[discord.abc.GuildChannel | discord.Thread] = [
+            c
+            for c in [*self.server.channels, *self.server.threads]
+            if not isinstance(c, discord.CategoryChannel)
+            and c.permissions_for(me).read_message_history
+        ]
+        channels.sort(key=lambda c: (getattr(c, "position", 0), c.id))
+        return _dump([entry(c) for c in channels])
 
     async def _github_code_search(self, query: str, limit: int) -> dict[str, Any]:
         headers = {
