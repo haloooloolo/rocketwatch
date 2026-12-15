@@ -694,7 +694,7 @@ wheels = [
 
 [[package]]
 name = "cronitor"
-version = "4.10.0"
+version = "4.12.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "humanize" },
@@ -702,9 +702,9 @@ dependencies = [
     { name = "requests" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/83/97/f1a1dabaabe3b315e471354fe322a513b65d624fbb8c74a8aa1adfb70250/cronitor-4.10.0.tar.gz", hash = "sha256:a0f65799ed8f7439adea806d5690cb45e8a037ce7ae496d22473b4c97b5dc3ce", size = 55048, upload-time = "2026-12-05T00:14:05.049Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b8/93/ab948bd9a8d10cf7412a82d66b8011eff59b15168ffb489cafe00e839e22/cronitor-4.12.0.tar.gz", hash = "sha256:d142e884fd75a3ae6fb14f5f6419025ab9a6eae2ad31128fd08ae07c09d23eda", size = 138593, upload-time = "2026-12-12T17:47:52.985Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/7f/3b997e26a2135fcced2fc9430d127a94440a93ad192f9351490488bc2449/cronitor-4.10.0-py2.py3-none-any.whl", hash = "sha256:f64975dc54267ae5f1b33a9f214f215265b8449ab47ff8eeb12bcf06d1003336", size = 54976, upload-time = "2026-12-05T00:14:04.084Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/b0/2417061739f67bab8364f4171449d18bd4ebed7d24108974d2b3bff915ea/cronitor-4.12.0-py2.py3-none-any.whl", hash = "sha256:4d111a2826bf31244448fc80fb3c82255c39d05435bb579d37777a3ea9aaf4cd", size = 130129, upload-time = "2026-12-12T17:47:51.894Z" },
 ]
 
 [[package]]
@@ -2735,7 +2735,7 @@ requires-dist = [
     { name = "bidict", specifier = "==0.24.1" },
     { name = "cachetools", specifier = "==8.0.5" },
     { name = "colorama", specifier = "==0.4.6" },
-    { name = "cronitor", specifier = "==4.10.0" },
+    { name = "cronitor", specifier = "==4.12.0" },
     { name = "discord-ext-voice-recv", specifier = ">=0.5.0" },
     { name = "discord-py", extras = ["voice"], specifier = "==2.7.1" },
     { name = "eth-typing", specifier = "==6.0.0" },
