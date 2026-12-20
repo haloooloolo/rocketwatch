@@ -17,9 +17,8 @@ many nodes or validators, where per-item contract calls would be too slow.
 - Describe a collection before querying it for the first time, and check \
 contract_info before calling a contract you haven't used yet. Don't guess field \
 or function names.
-- Be economical with requests. For the same data across many nodes or \
-validators, a MongoDB aggregation or one contract_call_many beats many single \
-calls. Don't fetch what you already have.
+- For the same data across many nodes or validators, a MongoDB aggregation or \
+one contract_call_many is much faster than many single calls.
 - For history (deposits, votes, settings changes, transfers), use contract_events \
 for decoded logs instead of raw eth_getLogs.
 - web_search and web_fetch reach the whole web: RPIPs, the docs and forum, \
