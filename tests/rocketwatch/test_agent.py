@@ -415,12 +415,6 @@ def _media_error(*paths: str) -> BadRequestError:
     return _bad_request("Could not process image", details=details)
 
 
-PREFILL = (
-    "This model does not support assistant message prefill. "
-    "The conversation must end with a user message."
-)
-
-
 async def test_unprocessable_images_are_left_out(
     provider: AnthropicProvider, create: AsyncMock
 ) -> None:
@@ -524,38 +518,34 @@ async def test_forces_answer_after_max_iterations(
     assert "say what you couldn't check" in note
 
 
-async def test_pause_turn_continues(
+def _roles(create: AsyncMock) -> list[str]:
+    return [m["role"] for m in create.call_args.kwargs["messages"]]
+
+
+async def test_pause_with_nothing_waiting_adds_a_user_turn(
     provider: AnthropicProvider, create: AsyncMock
 ) -> None:
     create.side_effect = [_response("pause_turn"), _answer("resumed")]
-    result = await run_agent(provider, "sys", [Turn("user", "q")], [], Reply)
-    assert result.output.answer == "resumed"
-
-
-async def test_pause_turn_refused_as_prefill_continues(
-    provider: AnthropicProvider, create: AsyncMock
-) -> None:
-    create.side_effect = [
-        _response("pause_turn"),
-        _bad_request(PREFILL),
-        _answer("resumed"),
-    ]
 
     result = await run_agent(provider, "sys", [Turn("user", "q")], [], Reply)
 
     assert result.output.answer == "resumed"
-    messages = create.call_args.kwargs["messages"]
-    # the paused turn, a user turn to resume it, then the answer
-    assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant"]
+    # the API refuses a paused turn sent back as the last message here
+    assert _roles(create) == ["user", "assistant", "user", "assistant"]
 
 
-async def test_prefill_error_after_a_user_turn_still_fails(
+async def test_pause_at_a_waiting_server_call_is_sent_back_as_is(
     provider: AnthropicProvider, create: AsyncMock
 ) -> None:
-    create.side_effect = [_bad_request(PREFILL)]
+    search = BetaServerToolUseBlock(
+        type="server_tool_use", id="srv1", name="web_search", input={"query": "x"}
+    )
+    create.side_effect = [_response("pause_turn", search), _answer("resumed")]
 
-    with pytest.raises(BadRequestError):
-        await run_agent(provider, "sys", [Turn("user", "q")], [], Reply)
+    result = await run_agent(provider, "sys", [Turn("user", "q")], [], Reply)
+
+    assert result.output.answer == "resumed"
+    assert _roles(create) == ["user", "assistant", "assistant"]
 
 
 async def test_server_tools_are_sent_and_counted(

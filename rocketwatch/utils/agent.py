@@ -335,19 +335,6 @@ def _unreadable_media(err: Exception) -> list[str]:
     return [p for p in details.get("paths") or [] if isinstance(p, str)]
 
 
-def _refused_resume(err: Exception, messages: list[BetaMessageParam]) -> bool:
-    """Whether the API took a paused turn sent back for resuming as a prefill,
-    which it does when the turn has no server tool call left to finish."""
-    body = getattr(err, "body", None)
-    error = body.get("error") if isinstance(body, dict) else None
-    message = error.get("message") if isinstance(error, dict) else None
-    return (
-        messages[-1]["role"] == "assistant"
-        and isinstance(message, str)
-        and "prefill" in message
-    )
-
-
 def _drop_media(messages: list[BetaMessageParam], paths: list[str]) -> bool:
     """Replaces the media blocks at paths with a note saying so. False if none
     of the paths led to one."""
@@ -547,9 +534,6 @@ async def run_agent[T: BaseModel](
                     )
                     break
                 except BadRequestError as err:
-                    if _refused_resume(err, messages):
-                        messages.append({"role": "user", "content": [CONTINUE]})
-                        continue
                     # one unreadable image shouldn't sink the whole answer
                     paths = _unreadable_media(err)
                     if not _drop_media(messages, paths):
@@ -619,7 +603,12 @@ async def run_agent[T: BaseModel](
                         )
                     messages.append({"role": "user", "content": results})
                 case "pause_turn":
-                    turn_open = True
+                    # sent back as is, a paused turn only resumes at a server tool
+                    # call still waiting for its result; elsewhere the API takes it
+                    # as a prefill and refuses it
+                    turn_open = _awaits_server_tool(response.content)
+                    if not turn_open:
+                        messages.append({"role": "user", "content": [CONTINUE]})
                 case "end_turn" | "stop_sequence":
                     text = "".join(b.text for b in response.content if b.type == "text")
                     output = schema.model_validate_json(text)
