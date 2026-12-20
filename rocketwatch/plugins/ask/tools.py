@@ -1,7 +1,7 @@
 import asyncio
 import json
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -52,6 +52,8 @@ MAX_MULTICALL = 500
 MAX_DISCORD_HISTORY = 100
 MAX_DISCORD_IMAGES = 4
 MAX_DISCORD_DOCUMENTS = 1
+# room kept for saying which messages didn't fit
+LEFT_OUT_NOTES = 500
 MAX_FILES = 10
 MAX_GITHUB_RESULTS = 30
 GITHUB_ORG = "rocket-pool"
@@ -607,25 +609,67 @@ def _history_bound(value: str | None) -> discord.Object | datetime | None:
     return _to_datetime(value)
 
 
+def _closest_first(
+    center: datetime | None, *, oldest_first: bool
+) -> Callable[[discord.Message], float]:
+    """Sorts messages by how close they are to what was asked for: center,
+    else the bound the history starts from."""
+
+    def key(message: discord.Message) -> float:
+        sent = message.created_at.timestamp()
+        if center is not None:
+            return abs(sent - center.timestamp())
+        return sent if oldest_first else -sent
+
+    return key
+
+
 async def _read_messages(
     messages: list[discord.Message],
     header: dict[str, Any],
-    first: discord.Message | None = None,
+    priority: Callable[[discord.Message], float],
 ) -> ToolOutput:
-    """messages as the model sees them, with images and PDFs while the budget
-    lasts; first gets the first pick of those."""
+    """messages as the model sees them, oldest first, with images and PDFs while
+    the budget lasts. Those that sort first by priority get the first pick of
+    media, and are the ones kept when a direct call's result would be too long."""
+    order = {m.id: i for i, m in enumerate(messages)}
+    ranked = sorted(dict.fromkeys(messages), key=priority)
     budget = MediaBudget(MAX_DISCORD_IMAGES, MAX_DISCORD_DOCUMENTS)
-    read: dict[int, MessageContent] = {}
-    for m in [first, *messages] if first is not None else messages:
-        if m.id not in read:
-            read[m.id] = await read_message(m, budget)
-    text = _dump(
-        {**header, "messages": [_discord_message(m, read[m.id]) for m in messages]}
-    )
+    read = {m.id: await read_message(m, budget) for m in ranked}
+    entries = {m.id: _discord_message(m, read[m.id]) for m in ranked}
+
+    kept = ranked
+    if not called_from_code():
+        room = MAX_RESULT_CHARS - len(json.dumps(header)) - LEFT_OUT_NOTES
+        kept = []
+        for m in ranked:
+            room -= len(json.dumps(_jsonable(entries[m.id]), default=str)) + 2
+            if room < 0:
+                break
+            kept.append(m)
+    kept.sort(key=lambda m: order[m.id])
+
+    result = dict(header)
+    if kept:
+        older = order[kept[0].id]
+        newer = len(messages) - 1 - order[kept[-1].id]
+    else:
+        older, newer = len(messages), 0
+    if older:
+        result["older_left_out"] = (
+            f"{older} older messages didn't fit; pass the first message's link "
+            "as before to read them"
+        )
+    if newer:
+        result["newer_left_out"] = (
+            f"{newer} newer messages didn't fit; pass the last message's link "
+            "as after to read them"
+        )
+    result["messages"] = [entries[m.id] for m in kept]
     return ToolOutput(
-        text,
-        [img for m in messages for img in read[m.id].images],
-        [doc for m in messages for doc in read[m.id].documents],
+        _dump(result),
+        [img for m in kept for img in read[m.id].images],
+        [doc for m in kept for doc in read[m.id].documents],
     )
 
 
@@ -1010,8 +1054,12 @@ class AskTools:
         except discord.NotFound:
             raise ToolError("No such message") from None
         name = getattr(channel, "name", None)
-        # a linked message gets the first pick of images and PDFs
-        return await _read_messages(messages, {"channel": name}, target)
+        if target is not None:
+            center: datetime | None = target.created_at
+        else:
+            center = around if isinstance(around, datetime) else None
+        priority = _closest_first(center, oldest_first=after is not None)
+        return await _read_messages(messages, {"channel": name}, priority)
 
     async def discord_channels(self, _: NoInput) -> str:
         assert self.server is not None

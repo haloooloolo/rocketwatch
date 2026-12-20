@@ -56,6 +56,9 @@ before running it. Files a script saves to the directory in the OUTPUT_DIR \
 environment variable can be shown and attached by name, like those from \
 save_file; other sandbox files can't. Files attached to your earlier answers \
 are in the INPUT_DIR directory.
+- For long stretches of Discord history, such as a busy day or a week, page \
+through discord_history in a script and keep only what matters, rather than \
+reading every page yourself. Scripts get messages as text only.
 - Draw charts with matplotlib in code_execution and save them as PNGs to \
 OUTPUT_DIR. Start with plt.style.use(os.environ["INPUT_DIR"] + \
 "/rocketwatch.mplstyle") for the bot's chart style.
