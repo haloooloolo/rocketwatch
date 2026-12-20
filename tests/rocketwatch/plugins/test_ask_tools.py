@@ -773,6 +773,66 @@ class TestDiscordHistory:
         assert await self._texts(tools, around=self.link(12), limit=1) == ["m12"]
         channel.history.assert_not_called()
 
+    @pytest.fixture
+    def long_messages(self, stored: list[MagicMock]) -> None:
+        # two fit in a direct call's result, not three
+        for m in stored:
+            m.content = m.clean_content = f"m{m.id} " + "x" * 12_000
+
+    async def _result(self, tools: AskTools, **args: Any) -> dict[str, Any]:
+        output = await tools.discord_history(DiscordHistoryInput(**args))
+        return json.loads(output.text)
+
+    @staticmethod
+    def _ids(result: dict[str, Any]) -> list[str]:
+        return [m["text"].split()[0] for m in result["messages"]]
+
+    @pytest.mark.usefixtures("long_messages")
+    async def test_too_long_keeps_the_newest_whole(self, tools: AskTools) -> None:
+        result = await self._result(tools, channel="2", limit=4)
+
+        assert self._ids(result) == ["m12", "m13"]
+        assert result["older_left_out"].startswith("2 older messages")
+        assert "newer_left_out" not in result
+
+    @pytest.mark.usefixtures("long_messages")
+    async def test_too_long_after_a_bound_keeps_the_earliest(
+        self, tools: AskTools
+    ) -> None:
+        result = await self._result(
+            tools, channel="2", limit=4, after="2026-10-24T21:00:00"
+        )
+
+        assert self._ids(result) == ["m10", "m11"]
+        assert result["newer_left_out"].startswith("2 newer messages")
+
+    @pytest.mark.usefixtures("long_messages")
+    async def test_too_long_around_keeps_the_linked_message(
+        self, tools: AskTools
+    ) -> None:
+        result = await self._result(tools, around=self.link(13), limit=4)
+
+        assert self._ids(result) == ["m12", "m13"]
+        assert "older_left_out" in result
+
+    @pytest.mark.usefixtures("long_messages", "from_script")
+    async def test_scripts_get_every_message(self, tools: AskTools) -> None:
+        result = await self._result(tools, channel="2", limit=4)
+
+        assert self._ids(result) == ["m10", "m11", "m12", "m13"]
+        assert "older_left_out" not in result
+
+    @pytest.mark.usefixtures("long_messages")
+    async def test_images_only_of_messages_shown(
+        self, tools: AskTools, stored: list[MagicMock]
+    ) -> None:
+        for m in stored:
+            m.attachments = [_image_attachment(m.id)]
+
+        output = await tools.discord_history(DiscordHistoryInput(channel="2", limit=4))
+
+        assert {image.data for image in output.images} == {png(12), png(13)}
+
     async def test_linked_message_gets_the_first_images(
         self, tools: AskTools, stored: list[MagicMock]
     ) -> None:
