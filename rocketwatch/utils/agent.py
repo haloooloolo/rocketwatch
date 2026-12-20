@@ -17,6 +17,7 @@ if TYPE_CHECKING:
         BetaContentBlockParam,
         BetaMessageParam,
         BetaOutputConfigParam,
+        BetaTextBlockParam,
         BetaToolChoiceParam,
         BetaToolParam,
         BetaToolResultBlockParam,
@@ -179,6 +180,7 @@ STOP_SCRIPT = (
     "Out of time for tool calls, so this one didn't run. Stop the script and "
     "answer with the data you have."
 )
+CONTINUE: BetaTextBlockParam = {"type": "text", "text": "Continue."}
 OUT_OF_TOOLS = (
     "No more tool calls are available. Answer now with the data you have, and "
     "say what you couldn't check."
@@ -331,6 +333,19 @@ def _unreadable_media(err: Exception) -> list[str]:
     if details.get("error_code") != "media_processing_failed":
         return []
     return [p for p in details.get("paths") or [] if isinstance(p, str)]
+
+
+def _refused_resume(err: Exception, messages: list[BetaMessageParam]) -> bool:
+    """Whether the API took a paused turn sent back for resuming as a prefill,
+    which it does when the turn has no server tool call left to finish."""
+    body = getattr(err, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    return (
+        messages[-1]["role"] == "assistant"
+        and isinstance(message, str)
+        and "prefill" in message
+    )
 
 
 def _drop_media(messages: list[BetaMessageParam], paths: list[str]) -> bool:
@@ -532,6 +547,9 @@ async def run_agent[T: BaseModel](
                     )
                     break
                 except BadRequestError as err:
+                    if _refused_resume(err, messages):
+                        messages.append({"role": "user", "content": [CONTINUE]})
+                        continue
                     # one unreadable image shouldn't sink the whole answer
                     paths = _unreadable_media(err)
                     if not _drop_media(messages, paths):

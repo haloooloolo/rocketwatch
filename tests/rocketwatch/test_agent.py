@@ -399,22 +399,26 @@ async def test_tool_images_reach_the_model(
     assert picture["type"] == "image"
 
 
-def _media_error(*paths: str) -> BadRequestError:
+def _bad_request(message: str, **error: Any) -> BadRequestError:
     request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
-    details = {"error_code": "media_processing_failed", "paths": list(paths)}
     body = {
         "type": "error",
-        "error": {
-            "type": "invalid_request_error",
-            "message": "Could not process image",
-            "details": details,
-        },
+        "error": {"type": "invalid_request_error", "message": message, **error},
     }
     return BadRequestError(
-        "Could not process image",
-        response=httpx2.Response(400, request=request),
-        body=body,
+        message, response=httpx2.Response(400, request=request), body=body
     )
+
+
+def _media_error(*paths: str) -> BadRequestError:
+    details = {"error_code": "media_processing_failed", "paths": list(paths)}
+    return _bad_request("Could not process image", details=details)
+
+
+PREFILL = (
+    "This model does not support assistant message prefill. "
+    "The conversation must end with a user message."
+)
 
 
 async def test_unprocessable_images_are_left_out(
@@ -526,6 +530,32 @@ async def test_pause_turn_continues(
     create.side_effect = [_response("pause_turn"), _answer("resumed")]
     result = await run_agent(provider, "sys", [Turn("user", "q")], [], Reply)
     assert result.output.answer == "resumed"
+
+
+async def test_pause_turn_refused_as_prefill_continues(
+    provider: AnthropicProvider, create: AsyncMock
+) -> None:
+    create.side_effect = [
+        _response("pause_turn"),
+        _bad_request(PREFILL),
+        _answer("resumed"),
+    ]
+
+    result = await run_agent(provider, "sys", [Turn("user", "q")], [], Reply)
+
+    assert result.output.answer == "resumed"
+    messages = create.call_args.kwargs["messages"]
+    # the paused turn, a user turn to resume it, then the answer
+    assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant"]
+
+
+async def test_prefill_error_after_a_user_turn_still_fails(
+    provider: AnthropicProvider, create: AsyncMock
+) -> None:
+    create.side_effect = [_bad_request(PREFILL)]
+
+    with pytest.raises(BadRequestError):
+        await run_agent(provider, "sys", [Turn("user", "q")], [], Reply)
 
 
 async def test_server_tools_are_sent_and_counted(
