@@ -93,7 +93,7 @@ def _build_finality_embed(
 class BeaconEvents(EventPlugin):
     def __init__(self, bot: RocketWatch) -> None:
         super().__init__(bot)
-        self.finality_delay_threshold = 3
+        self.finality_delay_threshold = 5
 
     async def _get_new_events(self) -> list[Event]:
         from_block = BlockNumber(self.last_served_block + 1 - self.lookback_distance)
