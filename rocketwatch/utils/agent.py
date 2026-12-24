@@ -110,14 +110,14 @@ class ModelPrice:
     long_rates: ModelPrice | None = None
 
 
-# Anthropic's list prices as of October 2026; update when they change
+# Anthropic's list prices as of December 2026; update when they change
 PRICES = {
-    "claude-opus-5-5": ModelPrice(4.00, 20.00, 0.20, 5.00),
-    "claude-sonnet-5-5": ModelPrice(2.00, 10.00, 0.20, 2.50),
+    "claude-opus-5-6": ModelPrice(4.00, 20.00, 0.20, 5.00),
+    "claude-sonnet-5-6": ModelPrice(2.00, 10.00, 0.10, 2.50),
     "claude-haiku-5-5": ModelPrice(
         0.10, 0.50, 0.01, 0.125, 100_000, ModelPrice(0.50, 2.50, 0.05, 0.625)
     ),
-    "claude-fable-5-1": ModelPrice(10.00, 50.00, 0.25, 12.50),
+    "claude-fable-5-2": ModelPrice(8.00, 40.00, 0.20, 10.00),
 }
 # for models missing above, so limits on cost still hold
 UNKNOWN_PRICE = max(PRICES.values(), key=lambda price: price.output)

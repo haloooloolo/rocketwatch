@@ -218,9 +218,9 @@ async def test_usage_survives_a_failed_run(
 
 
 def test_request_cost() -> None:
-    # Opus 5.5: 100k uncached at $4, 800k reads at $0.20, 200k writes at $5,
+    # Opus 5.6: 100k uncached at $4, 800k reads at $0.20, 200k writes at $5,
     # 50k output at $20 per million, plus 4 searches at a cent
-    cost = request_cost("claude-opus-5-5", 100_000, 800_000, 200_000, 50_000, 4)
+    cost = request_cost("claude-opus-5-6", 100_000, 800_000, 200_000, 50_000, 4)
     assert cost == pytest.approx(0.4 + 0.16 + 1.0 + 1.0 + 0.04)
 
 
@@ -245,7 +245,7 @@ async def test_cost_adds_up_per_request(
     provider: AnthropicProvider, create: AsyncMock
 ) -> None:
     first, second = _tool_use(("t1", "echo", {"value": 1})), _answer("done")
-    first.model = second.model = "claude-opus-5-5"
+    first.model = second.model = "claude-opus-5-6"
     create.side_effect = [first, second]
     result = await run_agent(
         provider, "sys", [Turn("user", "q")], [_echo_tool()], Reply
@@ -258,7 +258,7 @@ async def test_answers_once_the_cost_limit_is_reached(
     provider: AnthropicProvider, create: AsyncMock
 ) -> None:
     first = _tool_use(("t1", "echo", {"value": 1}))
-    first.model = "claude-opus-5-5"
+    first.model = "claude-opus-5-6"
     first.usage.output_tokens = 50_000  # $1 at $20 per million
     create.side_effect = [first, _answer("partial")]
 
