@@ -29,6 +29,7 @@ from rocketwatch.plugins.ask.messages import (
     read_message,
     take_image,
 )
+from rocketwatch.plugins.ask.node_limit import NodeSlots
 from rocketwatch.plugins.ask.prompt import build_system_prompt
 from rocketwatch.plugins.ask.tools import PUBLIC_COLLECTIONS, WEB_TOOLS, AskTools
 from rocketwatch.plugins.ask.trace import AnswerTraces
@@ -270,6 +271,7 @@ class Ask(commands.Cog):
         )
         self.traces = AnswerTraces(bot.db["ask_traces"])
         self.running: set[int] = set()
+        self.node_slots = NodeSlots()
 
     async def cog_unload(self) -> None:
         self.bot.remove_dynamic_items(ChoiceButton)
@@ -446,6 +448,7 @@ class Ask(commands.Cog):
                     self.bot,
                     server=message.guild,
                     collections=None if owner else PUBLIC_COLLECTIONS,
+                    node_slots=self.node_slots,
                 )
                 async with asyncio.timeout(ANSWER_TIMEOUT):
                     turns, answer_files = await self._build_turns(message, asker)

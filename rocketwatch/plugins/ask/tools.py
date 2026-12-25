@@ -1,7 +1,7 @@
 import asyncio
 import json
 import re
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -27,6 +27,7 @@ from rocketwatch.plugins.ask.messages import (
     open_channel,
     read_message,
 )
+from rocketwatch.plugins.ask.node_limit import SWEEP_BUDGET, NodeLimit, NodeSlots
 from rocketwatch.plugins.collateral.collateral import get_node_collateral_data
 from rocketwatch.plugins.signaling.signaling import Proposal, Signaling
 from rocketwatch.utils import solidity
@@ -149,6 +150,24 @@ PUBLIC_COLLECTIONS = frozenset(
 _RPC_PREFIXES = ("eth_", "net_", "web3_", "debug_trace", "trace_", "txpool_")
 _RPC_BLOCKED = ("eth_send", "eth_sign", "eth_submit")
 _BLOCK_TAGS = {"latest", "safe", "finalized", "pending"}
+_HISTORY_METHODS = (
+    "eth_getTransactionReceipt",
+    "eth_getBlockReceipts",
+    "debug_trace",
+    "trace_",
+)
+# where the methods that read state take their block
+_STATE_BLOCK_PARAM = {
+    "eth_call": 1,
+    "eth_createAccessList": 1,
+    "eth_estimateGas": 1,
+    "eth_getBalance": 1,
+    "eth_getCode": 1,
+    "eth_getProof": 2,
+    "eth_getStorageAt": 2,
+    "eth_getTransactionCount": 1,
+    "eth_simulateV1": 1,
+}
 _UNFILTERED_VALIDATORS = re.compile(
     r"^/eth/v\d+/beacon/states/[^/]+/(validators|validator_balances)/?$"
 )
@@ -673,6 +692,28 @@ async def _read_messages(
     )
 
 
+def _is_old_block(block: Any) -> bool:
+    # any block given by number counts, as checking its age would take a request
+    return block is not None and not (isinstance(block, str) and block in _BLOCK_TAGS)
+
+
+def _is_sweep(args: BaseModel) -> bool:
+    """Whether a call is of the kind that loads the node when made over a long
+    range: receipts, traces and state at old blocks."""
+    if isinstance(args, (ContractCallInput, ContractCallManyInput)):
+        return _is_old_block(args.block)
+    if isinstance(args, EthRpcInput):
+        if args.method.startswith(_HISTORY_METHODS):
+            return True
+        position = _STATE_BLOCK_PARAM.get(args.method)
+        return (
+            position is not None
+            and len(args.params) > position
+            and _is_old_block(args.params[position])
+        )
+    return False
+
+
 class AskTools:
     """The read-only tools for one question, and the files it produces."""
 
@@ -683,16 +724,27 @@ class AskTools:
         discord_client: discord.Client | None = None,
         server: discord.Guild | None = None,
         collections: Collection[str] | None = None,
+        node_slots: NodeSlots | None = None,
     ) -> None:
         """The Discord tools read whatever the bot can; server is the one whose
         channels discord_channels lists. collections limits MongoDB access;
-        None allows all."""
+        None allows all. node_slots is shared between answers."""
         self.db = db
         self.github_token = github_token
         self.discord_client = discord_client
         self.server = server
         self.collections = collections
         self.files: dict[str, bytes] = {}
+        self.node_limit = NodeLimit(node_slots or NodeSlots())
+
+    def _on_node[T: BaseModel](
+        self, run: Callable[[T], Awaitable[str]]
+    ) -> Callable[[T], Awaitable[str]]:
+        async def limited(args: T) -> str:
+            async with self.node_limit.slot(sweep=_is_sweep(args)):
+                return await run(args)
+
+        return limited
 
     def definitions(self) -> list[AgentTool]:
         tools = [
@@ -735,7 +787,7 @@ class AskTools:
                 "Show a contract's address and the signatures of its functions and "
                 "events.",
                 ContractInput,
-                self.contract_info,
+                self._on_node(self.contract_info),
             ),
             AgentTool(
                 "contract_call",
@@ -743,7 +795,7 @@ class AskTools:
                 "result with its output types. Integers are raw (usually wei). "
                 "Any function can be simulated; nothing is ever sent on-chain.",
                 ContractCallInput,
-                self.contract_call,
+                self._on_node(self.contract_call),
             ),
             AgentTool(
                 "contract_call_many",
@@ -752,7 +804,7 @@ class AskTools:
                 "megapools. Results are in call order, null where a call reverted. "
                 "Use this rather than many separate contract_calls.",
                 ContractCallManyInput,
-                self.contract_call_many,
+                self._on_node(self.contract_call_many),
             ),
             AgentTool(
                 "contract_events",
@@ -760,22 +812,25 @@ class AskTools:
                 f"range of at most {MAX_EVENT_BLOCK_RANGE} blocks (~12s per block). "
                 "Returns the total match count and the newest events.",
                 ContractEventsInput,
-                self.contract_events,
+                self._on_node(self.contract_events),
             ),
             AgentTool(
                 "eth_rpc",
                 "Send a read-only JSON-RPC request to the execution node, e.g. "
-                "eth_getBalance, eth_getTransactionReceipt, eth_getLogs (at most "
-                f"{MAX_LOG_BLOCK_RANGE} blocks per call), debug_traceTransaction.",
+                "eth_getBalance, eth_getTransactionReceipt, eth_getBlockReceipts, "
+                f"eth_getLogs (at most {MAX_LOG_BLOCK_RANGE} blocks per call), "
+                "debug_traceTransaction. Receipts, traces and reads at old blocks "
+                f"are limited to {SWEEP_BUDGET} calls per answer, shared with "
+                "contract calls at old blocks.",
                 EthRpcInput,
-                self.eth_rpc,
+                self._on_node(self.eth_rpc),
             ),
             AgentTool(
                 "beacon_get",
                 "GET a beacon node API path. Validator state endpoints need an id "
                 "filter (indices or pubkeys, comma-separated). Balances are in gwei.",
                 BeaconGetInput,
-                self.beacon_get,
+                self._on_node(self.beacon_get),
             ),
             AgentTool(
                 "node_collateral",
@@ -783,7 +838,7 @@ class AskTools:
                 "and borrowed ETH, RPL stake and RPL value as a percentage of each. "
                 "For one node, or a network summary with percentiles.",
                 NodeCollateralInput,
-                self.node_collateral,
+                self._on_node(self.node_collateral),
             ),
             AgentTool(
                 "save_file",
@@ -798,7 +853,7 @@ class AskTools:
                 "pick blocks for historical contract calls and event ranges; the node "
                 "keeps full history.",
                 BlockTimeInput,
-                self.block_time,
+                self._on_node(self.block_time),
             ),
             AgentTool(
                 "address_info",
@@ -806,7 +861,7 @@ class AskTools:
                 "shows for it, whether it is a Rocket Pool contract, and whether it is "
                 "a registered node, minipool or megapool.",
                 AddressInfoInput,
-                self.address_info,
+                self._on_node(self.address_info),
             ),
             AgentTool(
                 "rocketdash_get",

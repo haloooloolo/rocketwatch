@@ -1,4 +1,5 @@
 from rocketwatch import GITHUB_REPO
+from rocketwatch.plugins.ask.node_limit import SWEEP_BUDGET
 from rocketwatch.utils.config import cfg
 
 _TEMPLATE = """\
@@ -40,6 +41,14 @@ messages are shown to you, and other files are described.
 rocketdash_get is usually quicker than many archive calls. It is a third-party \
 site, so check headline figures against the chain when they matter. For \
 historical contract state, find the block with block_time.
+- Receipts, traces and calls at old blocks are slow for the node. An answer gets \
+{sweep_budget} of them and only a few run at a time, so scripts should make them \
+in batches of about 50. When only the logs matter, use contract_events instead \
+of receipts, and when you need most of a block's receipts, one \
+eth_getBlockReceipts. For a value over time, check MongoDB and rocketdash_get \
+first, else sample 50 to 100 blocks and zoom in where it changes, reading \
+several values at a block with one contract_call_many. Say so when figures come \
+from a sample.
 - Signaling (off-chain) vote results come from signaling_proposals and \
 signaling_votes; on-chain pDAO proposals from the rocketDAOProtocolProposal \
 contracts and their events.
@@ -155,4 +164,5 @@ def build_system_prompt() -> str:
         el_explorer=el_explorer,
         cl_explorer=cl_explorer,
         repo=GITHUB_REPO,
+        sweep_budget=SWEEP_BUDGET,
     )
