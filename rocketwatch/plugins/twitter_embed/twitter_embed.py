@@ -1,6 +1,8 @@
 import asyncio
+import html
 import logging
 import re
+from collections.abc import Sequence
 from typing import Any, NamedTuple
 
 import aiohttp
@@ -38,6 +40,10 @@ FX_TWEET_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Parts of a tweet that a preview may drop or render differently.
+_UNCOMPARABLE_RE = re.compile(r"\A(?:\s*@\w+)+|https?://\S+", re.IGNORECASE)
+_MASKED_LINK_RE = re.compile(r"\[(?P<label>[^\]]+)\]\(<?https?://[^)]+\)")
+
 MAX_TWEETS_PER_MESSAGE = 4
 MAX_MESSAGE_TEXT = 4000
 MAX_GALLERY_IMAGES = 4  # Discord shows at most four images in one media gallery
@@ -45,7 +51,7 @@ MAX_GALLERY_IMAGES = 4  # Discord shows at most four images in one media gallery
 # Wait before replying so that (a) a message removed for spam shortly after
 # posting is gone before we react, and (b) Discord has had time to attach its
 # own link preview, which we check to decide what (if anything) to contribute.
-REPLY_DELAY_SECONDS = 5
+REPLY_DELAY_SECONDS = 10
 
 
 class _Card(NamedTuple):
@@ -115,18 +121,86 @@ def _video_url(media: Any) -> str | None:
     return None
 
 
-def _native_misses_content(tweet: dict[str, Any]) -> bool:
-    """Content a native X preview drops: the body of a long 'note' tweet (it gets
-    truncated) and any quoted tweet (previews never include the quote).
+def _native_previews(
+    embeds: Sequence[discord.Embed], tweet_id: str
+) -> list[discord.Embed]:
+    """The message's own previews that belong to this tweet."""
+    pattern = re.compile(rf"/status/{tweet_id}(?!\d)")
+    return [e for e in embeds if e.url and pattern.search(e.url)]
+
+
+def _comparable(text: str) -> tuple[str, list[int]]:
+    """``text`` reduced to what survives Discord's reformatting (letters and digits,
+    without links or leading reply mentions), and each kept character's index.
     """
-    return bool(tweet.get("is_note_tweet")) or isinstance(tweet.get("quote"), dict)
+    skipped: set[int] = set()
+    for match in _UNCOMPARABLE_RE.finditer(text):
+        skipped.update(range(*match.span()))
+    kept = [i for i, c in enumerate(text) if c.isalnum() and i not in skipped]
+    # lower() can expand a character, which would misalign the indices.
+    return "".join(text[i].lower()[0] for i in kept), kept
 
 
-def _native_plays_video(embeds: list[discord.Embed], tweet_id: str) -> bool:
-    """Whether a native preview for this tweet already carries a playable video
-    (as opposed to just a still image)."""
-    needle = f"/status/{tweet_id}"
-    return any(e.url and needle in e.url and e.video and e.video.url for e in embeds)
+def _preview_text(previews: Sequence[discord.Embed]) -> str:
+    """The previews' text in comparable form."""
+    parts: list[str] = []
+    for embed in previews:
+        parts.append(embed.description or "")
+        parts.extend(field.value or "" for field in embed.fields)
+    # Keep the label of linked mentions and tags; other labels are shortened URLs.
+    text = _MASKED_LINK_RE.sub(
+        lambda m: m["label"] if m["label"][0] in "@#$" else "",
+        html.unescape("\n".join(parts)),
+    )
+    return _comparable(text)[0]
+
+
+def _shared_length(a: str, b: str) -> int:
+    """Length of the prefix ``a`` and ``b`` have in common."""
+    length = 0
+    for x, y in zip(a, b, strict=False):
+        if x != y:
+            break
+        length += 1
+    return length
+
+
+def _continuation(text: str, preview: str) -> str:
+    """The part of ``text`` after the point where ``preview`` leaves off."""
+    key, positions = _comparable(text)
+    shared = _shared_length(key, preview)
+    if shared == len(key):
+        return ""
+    if shared == 0:
+        return text
+
+    start = positions[shared - 1] + 1
+    if text[start].isalnum():
+        # Cut off mid-word: resume from the start of that word.
+        while start > 0 and not text[start - 1].isspace():
+            start -= 1
+    else:
+        while not (text[start].isalnum() or text[start].isspace()):
+            start += 1
+    return f"…{text[start:].lstrip()}" if start else text
+
+
+def _missing_text(tweet: dict[str, Any], previews: Sequence[discord.Embed]) -> str:
+    """The text a native preview leaves out: the rest of a long "note" tweet (it
+    gets truncated) and the quoted tweet.
+    """
+    preview = _preview_text(previews)
+    text = tweet.get("text") or ""
+    missing = _continuation(text, preview) if tweet.get("is_note_tweet") else ""
+
+    quote = tweet.get("quote")
+    if isinstance(quote, dict):
+        # Look only past the tweet's own text, which may itself contain a short quote.
+        after_text = preview[_shared_length(_comparable(text)[0], preview) :]
+        quote_key, _ = _comparable(quote.get("text") or "")
+        if not quote_key or quote_key not in after_text:
+            missing += _format_quote(quote)
+    return _truncate(missing.strip(), MAX_MESSAGE_TEXT)
 
 
 def _author_label(author: dict[str, Any]) -> str:
@@ -169,7 +243,7 @@ def xcancel_status_url(tweet: dict[str, Any]) -> str:
     return _xcancel_url(*_screen_name_and_id(tweet))
 
 
-def _body_text(tweet: dict[str, Any], limit: int = MAX_MESSAGE_TEXT) -> str:
+def _body_text(tweet: dict[str, Any], limit: int) -> str:
     text = tweet.get("text") or ""
     quote = tweet.get("quote")
     if isinstance(quote, dict):
@@ -209,16 +283,15 @@ _TopLevel = (
 def build_tweet_components(
     tweet: dict[str, Any],
     *,
-    native_present: bool = False,
-    native_plays_video: bool = False,
+    previews: Sequence[discord.Embed] = (),
 ) -> list[_TopLevel]:
     """Build the Components-V2 reply pieces for one tweet.
 
-    With no native preview the card is full (author, text, media, stats). With a
-    native preview we add a card only for what it drops — long "note" text,
-    quoted tweets, and a video it renders as a still image. The xcancel link
-    button is always a separate row *beneath* the card (and the only piece when
-    there is no card to add).
+    ``previews`` are the original message's own embeds of this tweet. Without any,
+    the card is full (author, text, media, stats). Otherwise we add a card only for
+    what they drop — the rest of a long "note" text, quoted tweets, and a video
+    rendered as a still image. The xcancel link button is always a separate row
+    *beneath* the card (and the only piece when there is no card to add).
     """
     author: dict[str, Any] = (
         tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
@@ -231,7 +304,7 @@ def build_tweet_components(
     )
     has_content = False
 
-    if not native_present:
+    if not previews:
         # No avatar: a V2 Section thumbnail can't be resized and makes the header
         # too tall. Author is plain bold text, not a masked link — masked links
         # render literally when the name contains emoji (e.g. flags); the xcancel
@@ -248,12 +321,12 @@ def build_tweet_components(
         container.add_item(discord.ui.TextDisplay(footer_line))
         has_content = True
     else:
-        if _native_misses_content(tweet) and (body := _body_text(tweet)):
+        if body := _missing_text(tweet, previews):
             container.add_item(discord.ui.TextDisplay(body))
             has_content = True
         if (
             _video_url(media)
-            and not native_plays_video
+            and not any(e.video and e.video.url for e in previews)
             and (gallery := _media_gallery(media)) is not None
         ):
             container.add_item(gallery)
@@ -328,13 +401,11 @@ class TwitterEmbed(commands.Cog):
             # Original is gone (e.g. removed as spam) during the delay.
             return
 
-        native = message.embeds
         view = discord.ui.LayoutView(timeout=None)
         for card in cards:
             for component in build_tweet_components(
                 card.tweet,
-                native_present=bool(native),
-                native_plays_video=_native_plays_video(native, card.tweet_id),
+                previews=_native_previews(message.embeds, card.tweet_id),
             ):
                 view.add_item(component)
         for user, tweet_id in fx_buttons:

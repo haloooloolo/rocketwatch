@@ -42,6 +42,24 @@ def _tweet(**overrides: Any) -> dict[str, Any]:
     return tweet
 
 
+_TWEET_URL = "https://x.com/jack/status/20"
+
+
+def _preview(description: str | None, url: str = _TWEET_URL) -> discord.Embed:
+    """A Discord-generated preview of a tweet."""
+    return discord.Embed(url=url, description=description)
+
+
+def _texts(tweet: dict[str, Any], preview: discord.Embed) -> list[str]:
+    """The text blocks we add next to ``preview``."""
+    return [
+        item.content
+        for component in build_tweet_components(tweet, previews=[preview])
+        for item in component.walk_children()
+        if isinstance(item, discord.ui.TextDisplay)
+    ]
+
+
 def _blob(view: discord.ui.LayoutView) -> str:
     """The serialized component payload as a searchable string."""
     return json.dumps(view.to_components(), ensure_ascii=False)
@@ -204,41 +222,87 @@ class TestBuildComponents:
         comps = build_tweet_components(_tweet(text="x" * 9997))
         assert _total_text_chars(comps) <= MAX_MESSAGE_TEXT
 
-    def test_native_present_posts_only_a_bare_button(self) -> None:
-        # Native preview covers a plain tweet, so we add only the xcancel button
+    def test_preview_covering_tweet_leaves_only_a_bare_button(self) -> None:
+        # The preview covers a plain tweet, so we add only the xcancel button
         # (no card box).
-        comps = build_tweet_components(_tweet(text="covered"), native_present=True)
+        comps = build_tweet_components(
+            _tweet(text="covered"), previews=[_preview("covered")]
+        )
         assert len(comps) == 1
         assert isinstance(comps[0], discord.ui.ActionRow)
         blob = _components_blob(comps)
         assert "https://xxcancel.com/jack/status/20" in blob
         assert "covered" not in blob
 
-    def test_native_present_note_supplies_full_text(self) -> None:
-        tweet = _tweet(text="the full long body", is_note_tweet=True)
-        blob = _components_blob(build_tweet_components(tweet, native_present=True))
-        assert "the full long body" in blob
+    @pytest.mark.parametrize(
+        "description",
+        [
+            "First part. Second…",
+            "First part. Second pa…",
+            "First part. Second https://t.co/abc",
+            "@someone First part. Second…",
+        ],
+    )
+    def test_truncated_note_continues_where_preview_stops(
+        self, description: str
+    ) -> None:
+        tweet = _tweet(text="First part. Second part. Third.", is_note_tweet=True)
+        assert _texts(tweet, _preview(description)) == ["…part. Third."]
 
-    def test_native_present_quote_supplies_quote(self) -> None:
-        quote = {"text": "original take", "author": {"screen_name": "satoshi"}}
-        blob = _components_blob(
-            build_tweet_components(_tweet(quote=quote), native_present=True)
+    def test_note_fully_in_preview_is_not_repeated(self) -> None:
+        tweet = _tweet(
+            text="Ask @jack & co about #eth: https://example.com/long/path",
+            is_note_tweet=True,
         )
-        assert "original take" in blob
+        preview = _preview(
+            "Ask [@jack](https://x.com/jack) &amp; co about "
+            "[#eth](https://x.com/hashtag/eth): "
+            "[example.com/long/pa…](https://t.co/abc)"
+        )
+        assert _texts(tweet, preview) == []
 
-    def test_native_present_video_supplies_player(self) -> None:
+    def test_note_unlike_preview_is_shown_in_full(self) -> None:
+        tweet = _tweet(text="the full long body", is_note_tweet=True)
+        assert _texts(tweet, _preview("something else")) == ["the full long body"]
+
+    def test_note_shown_in_full_when_preview_has_no_text(self) -> None:
+        tweet = _tweet(text="the full long body", is_note_tweet=True)
+        assert _texts(tweet, _preview(None)) == ["the full long body"]
+
+    def test_quote_is_added_without_repeating_the_tweet(self) -> None:
+        quote = {"text": "original take", "author": {"screen_name": "satoshi"}}
+        tweet = _tweet(text="my reply", quote=quote)
+        [text] = _texts(tweet, _preview("my reply"))
+        assert "original take" in text
+        assert "@satoshi" in text
+        assert "my reply" not in text
+
+    def test_quote_already_in_preview_is_not_repeated(self) -> None:
+        quote = {"text": "original take", "author": {"screen_name": "satoshi"}}
+        tweet = _tweet(text="my reply", quote=quote)
+        preview = _preview("my reply\n\n> **Quoting satoshi**\n> original take")
+        assert _texts(tweet, preview) == []
+
+    def test_quote_matching_the_tweets_own_words_is_still_added(self) -> None:
+        quote = {"text": "gm", "author": {"screen_name": "satoshi"}}
+        tweet = _tweet(text="he said gm", quote=quote)
+        [text] = _texts(tweet, _preview("he said gm"))
+        assert "> gm" in text
+
+    def test_still_preview_supplies_player(self) -> None:
         media = {"videos": [{"url": "http://vid/clip.mp4"}]}
         blob = _components_blob(
-            build_tweet_components(_tweet(media=media), native_present=True)
+            build_tweet_components(_tweet(media=media), previews=[_preview("")])
         )
         assert "http://vid/clip.mp4" in blob
 
-    def test_native_playing_video_omits_player(self) -> None:
+    def test_preview_playing_video_omits_player(self) -> None:
         media = {"videos": [{"url": "http://vid/clip.mp4"}]}
+        preview = discord.Embed.from_dict(
+            {"url": _TWEET_URL, "video": {"url": "http://native/clip.mp4"}}
+        )
         blob = _components_blob(
-            build_tweet_components(
-                _tweet(media=media), native_present=True, native_plays_video=True
-            )
+            build_tweet_components(_tweet(media=media), previews=[preview])
         )
         assert "http://vid/clip.mp4" not in blob
 
@@ -341,13 +405,27 @@ class TestOnMessage:
     ) -> None:
         cog._fetch_tweet = AsyncMock(return_value=_tweet(text="covered"))  # type: ignore[method-assign]
         message = _make_message(
-            "https://x.com/jack/status/20", embeds=[discord.Embed()]
+            "https://x.com/jack/status/20", embeds=[_preview("covered")]
         )
         await cog.on_message(message)
 
         blob = _reply_blob(message)
         assert "https://xxcancel.com/jack/status/20" in blob
         assert "covered" not in blob
+
+    @pytest.mark.parametrize(
+        "url", ["https://example.com/article", "https://x.com/jack/status/201"]
+    )
+    async def test_unrelated_preview_does_not_suppress_the_card(
+        self, cog: TwitterEmbed, url: str
+    ) -> None:
+        cog._fetch_tweet = AsyncMock(return_value=_tweet(text="uncovered"))  # type: ignore[method-assign]
+        message = _make_message(
+            f"https://x.com/jack/status/20 {url}", embeds=[_preview("other", url)]
+        )
+        await cog.on_message(message)
+
+        assert "uncovered" in _reply_blob(message)
 
     async def test_multi_image_tweet_renders_gallery(self, cog: TwitterEmbed) -> None:
         media = {"photos": [{"url": "http://img/1.jpg"}, {"url": "http://img/2.jpg"}]}
